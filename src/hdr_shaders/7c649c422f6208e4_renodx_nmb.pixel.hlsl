@@ -117,26 +117,30 @@
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
 
 // ============================================================================
-// RenoDX Pre-UI Linear AP1 HDR Tonemapper & Color Grading (register b13, space50)
+// RenoDX v1.1.0 Pre-UI Linear AP1 HDR Tonemapper & OKLab Grading (b13, space50)
 // ============================================================================
 cbuffer RenoDXConfig : register(b13, space50)
 {
-    float rdx_tone_map_type;        // 0=Vanilla, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard
-    float rdx_peak_nits;            // Target display peak brightness (nits)
-    float rdx_game_nits;            // Game paper white brightness (nits, ref 203)
-    uint  rdx_heap_view_slot;       // Host larp heap_view_slot (e.g. 606783; auto-detected from DXIL)
-    float rdx_exposure;             // Linear exposure multiplier (1.0 = neutral)
-    float rdx_highlights;           // Highlight gain/power (1.0 = neutral)
-    float rdx_shadows;              // Shadow lift/depth (1.0 = neutral)
-    float rdx_contrast;             // Contrast around 18% mid-gray (1.0 = neutral)
-    float rdx_saturation;           // Global saturation (1.0 = neutral)
-    float rdx_highlight_saturation; // Highlight chroma boost/rolloff (1.0 = neutral)
-    float rdx_blowout;              // Highlight desaturation / blowout (0.0..1.0)
-    float rdx_flare;                // Smooth black-floor / flare fix (0.0..1.0)
-    float rdx_hue_correction;       // Hue preservation toward reference (0.0..1.0)
-    float rdx_color_grade_strength; // 3D LUT color grade strength (0.0..1.0)
-    float rdx_vignette_strength;    // HDR vignette strength (0.0=removed, 1.0=vanilla)
-    float rdx_flags;                // > 0.5 = active
+    float rdx_tone_map_type;        // [0] 0=Vanilla+, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard, 5=Neutwo, 6=ExpRolloff
+    float rdx_peak_nits;            // [1] Target display peak brightness (nits)
+    float rdx_game_nits;            // [2] Game paper white brightness (nits, ref 203)
+    uint  rdx_heap_view_slot;       // [3] Host larp heap_view_slot (e.g. 606783; auto-detected from DXIL)
+    float rdx_exposure;             // [4] Linear exposure multiplier (1.0 = neutral)
+    float rdx_highlights;           // [5] Highlight power above 0.18 (1.0 = neutral)
+    float rdx_shadows;              // [6] Shadow lift/depth below 0.18 (1.0 = neutral)
+    float rdx_contrast;             // [7] Contrast around 18% mid-gray (1.0 = neutral)
+    float rdx_saturation;           // [8] Perceptual OKLab saturation (1.0 = neutral)
+    float rdx_highlight_saturation; // [9] Perceptual OKLab highlight chroma (1.0 = neutral)
+    float rdx_blowout;              // [10] OKLab highlight desaturation / blowout (0.0..1.0)
+    float rdx_flare;                // [11] Smooth black-floor / flare fix (0.0..1.0)
+    float rdx_hue_correction;       // [12] OKLCh hue preservation (0.0=per-channel, 1.0=hue-locked)
+    float rdx_color_grade_strength; // [13] Anchored LUT1+LUT2 strength (0.0..1.0)
+    float rdx_vignette_strength;    // [14] HDR vignette strength (0.0=removed, 1.0=vanilla)
+    float rdx_flags;                // [15] > 0.5 = active
+    float rdx_ui_nits;              // [16] Independent UI brightness (nits; <= 0 = game default)
+    float rdx_white_clip;           // [17] White clip in paper-white multiples (<= 0 = auto)
+    float rdx_shoulder_start;       // [18] Shoulder start fraction of peak (<= 0 = curve default)
+    float rdx_ui_flags;             // [19] > 0.5 = 6c948c6e+886e627b cb1 black_pt/contrast_s bypass synced
 };
 
 static const float3 RDX_AP1_LUMA = float3(0.272228718f, 0.674081683f, 0.0536895208f);
@@ -159,7 +163,7 @@ float rdx_luma(float3 c)
     return dot(c, RDX_AP1_LUMA);
 }
 
-// Sanitize NaN -> 0 and +Inf -> 65504 so +Inf / +Inf never produces NaN black pixels (M3)
+// Sanitize NaN -> 0 and +Inf -> 65504 so +Inf / +Inf never produces NaN black pixels
 float3 rdx_sanitize(float3 c)
 {
     c.x = isnan(c.x) ? 0.0f : clamp(c.x, 0.0f, 65504.0f);
@@ -168,57 +172,162 @@ float3 rdx_sanitize(float3 c)
     return c;
 }
 
-// Luma- & hue-preserving saturation that never pushes channels negative (M4)
-float3 rdx_apply_saturation(float3 c, float y, float sat)
+float rdx_signed_cbrt(float x)
 {
-    if (sat <= 1.0f)
-    {
-        return max(lerp(float3(y, y, y), c, max(sat, 0.0f)), 0.0f);
-    }
-    float min_c = min(c.r, min(c.g, c.b));
-    float max_sat = (y > min_c + 1e-6f) ? (y / (y - min_c)) : sat;
-    float eff_sat = min(sat, max_sat);
-    return max(lerp(float3(y, y, y), c, eff_sat), 0.0f);
+    float ax = abs(x);
+    float r = (ax > 0.0f) ? pow(ax, 0.333333343f) : 0.0f;
+    return (x < 0.0f) ? -r : r;
 }
 
-// Combine per-channel and luminance-preserving curves without EVER exceeding peak on saturated primaries (C4)
-// and apply optional highlight blowout uniformly across all tone mappers (M2)
+// Exact ACEScg AP1 (D60) <-> OKLab (via Bradford D60->D65 + Ottosson OKLMS, row-normalized white=(1,1,1))
+float3 rdx_ap1_to_oklab(float3 c)
+{
+    float l = 0.631763151f * c.r + 0.348899492f * c.g + 0.019337357f * c.b;
+    float m = 0.270062909f * c.r + 0.630934422f * c.g + 0.099002669f * c.b;
+    float s = 0.098742879f * c.r + 0.185232579f * c.g + 0.716024542f * c.b;
+
+    float l_ = rdx_signed_cbrt(l);
+    float m_ = rdx_signed_cbrt(m);
+    float s_ = rdx_signed_cbrt(s);
+
+    return float3(
+        0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
+        1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
+        0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_
+    );
+}
+
+float3 rdx_oklab_to_ap1(float3 lab)
+{
+    float l_ = lab.x + 0.396337792f * lab.y + 0.215803758f * lab.z;
+    float m_ = lab.x - 0.105561342f * lab.y - 0.063854175f * lab.z;
+    float s_ = lab.x - 0.089484182f * lab.y - 1.291485538f * lab.z;
+
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+
+    return float3(
+         2.068575889f * l - 1.175202699f * m + 0.106626810f * s,
+        -0.876232537f * l + 2.149817663f * m - 0.273585126f * s,
+        -0.058587834f * l - 0.394083380f * m + 1.452671214f * s
+    );
+}
+
+// Constant-luminance AP1 gamut & peak clamp: eliminates negative channels and >peak overshoot cleanly
+float3 rdx_clamp_ap1_gamut(float3 c, float peak)
+{
+    c = float3(isnan(c.x) ? 0.0f : c.x, isnan(c.y) ? 0.0f : c.y, isnan(c.z) ? 0.0f : c.z);
+    float y = clamp(rdx_luma(c), 0.0f, peak);
+    float min_c = min(c.r, min(c.g, c.b));
+    if (min_c < 0.0f)
+    {
+        float t = (y > 1e-6f) ? saturate(y / (y - min_c)) : 0.0f;
+        c = lerp(float3(y, y, y), c, t);
+    }
+    float max_c = max(c.r, max(c.g, c.b));
+    if (max_c > peak && max_c > y + 1e-6f)
+    {
+        float t = saturate((peak - y) / (max_c - y));
+        c = lerp(float3(y, y, y), c, t);
+    }
+    return clamp(c, 0.0f, peak);
+}
+
+// Perceptual OKLab saturation scaling (constant perceptual hue, smooth gamut safety)
+float3 rdx_apply_oklab_saturation(float3 c, float sat)
+{
+    if (abs(sat - 1.0f) <= 0.001f) return c;
+    float y = max(rdx_luma(c), 0.0f);
+    if (y <= 1e-6f) return float3(0.0f, 0.0f, 0.0f);
+    float3 lab = rdx_ap1_to_oklab(c);
+    lab.yz *= max(sat, 0.0f);
+    float3 out_c = rdx_oklab_to_ap1(lab);
+    // Keep non-negative inside AP1 without twisting hue
+    float min_c = min(out_c.r, min(out_c.g, out_c.b));
+    if (min_c < 0.0f)
+    {
+        float yo = max(rdx_luma(out_c), 0.0f);
+        float t = (yo > min_c + 1e-6f) ? saturate(yo / (yo - min_c)) : 0.0f;
+        out_c = lerp(float3(yo, yo, yo), out_c, t);
+    }
+    return max(out_c, 0.0f);
+}
+
+// Perceptual OKLab / OKLCh tone-map finisher:
+// Preserves true scene OKLCh hue (stopping +23..34 deg sunset orange->yellow and cyan->purple shifts),
+// smoothly blends per-channel natural highlight rolloff with luminance-preserving chrominance,
+// applies constant-hue OKLab blowout, and enforces strict [0, peak] safety on every channel.
 float3 rdx_finish_tonemap(float3 by_chan, float3 by_luma, float y_tm, float peak, float blowout, float hue_corr)
 {
-    // Clamp by_luma along constant-luminance axis toward neutral y_tm so max(r,g,b) <= peak
-    float max_l = max(by_luma.r, max(by_luma.g, by_luma.b));
-    float3 by_luma_safe = by_luma;
-    if (max_l > peak && max_l > y_tm + 1e-6f)
-    {
-        float t = saturate((peak - y_tm) / (max_l - y_tm));
-        by_luma_safe = lerp(float3(y_tm, y_tm, y_tm), by_luma, t);
-    }
-    by_luma_safe = clamp(by_luma_safe, 0.0f, peak);
+    float3 by_luma_safe = rdx_clamp_ap1_gamut(by_luma, peak);
     by_chan = clamp(by_chan, 0.0f, peak);
 
-    // Blend between natural per-channel rolloff and luminance/hue-preserving rolloff (guaranteed <= peak)
-    float3 res = lerp(by_chan, by_luma_safe, saturate(hue_corr));
+    float3 lab_ch = rdx_ap1_to_oklab(by_chan);
+    float3 lab_lu = rdx_ap1_to_oklab(by_luma_safe);
+    // Take exact unshifted scene hue direction from unclamped non-negative by_luma
+    float3 lab_ref = rdx_ap1_to_oklab(max(by_luma, 0.0f));
 
-    // Optional highlight blowout (desaturate very bright highlights toward white)
+    float c_ch = length(lab_ch.yz);
+    float c_lu = length(lab_lu.yz);
+    float c_ref = length(lab_ref.yz);
+
+    float hc = saturate(hue_corr);
+    float L_out = lerp(lab_ch.x, lab_lu.x, hc);
+
+    float2 h_dir = float2(0.0f, 0.0f);
+    if (c_ref > 1e-5f && c_ch > 1e-5f)
+    {
+        float2 d_ch = lab_ch.yz / c_ch;
+        float2 d_ref = lab_ref.yz / c_ref;
+        float2 d_mix = lerp(d_ch, d_ref, hc);
+        float dn = length(d_mix);
+        h_dir = (dn > 1e-5f) ? (d_mix / dn) : d_ref;
+    }
+    else if (c_ref > 1e-5f)
+    {
+        h_dir = lab_ref.yz / c_ref;
+    }
+    else if (c_ch > 1e-5f)
+    {
+        h_dir = lab_ch.yz / c_ch;
+    }
+
+    // Blend chrominance between natural per-channel desaturation and luminance-preserving chroma
+    float C_out = lerp(c_ch, c_lu, hc * 0.75f);
+
+    // Optional constant-hue OKLab highlight blowout
     if (blowout > 0.001f && y_tm > 0.18f)
     {
-        float y_res = max(rdx_luma(res), 0.0f);
-        float t = saturate((y_res - 0.18f) / max(peak - 0.18f, 0.1f));
-        res = lerp(res, float3(y_res, y_res, y_res), saturate(blowout * t * t));
+        float t = saturate((y_tm - 0.18f) / max(peak - 0.18f, 0.1f));
+        C_out *= max(0.0f, 1.0f - saturate(blowout * t * t));
     }
-    return clamp(res, 0.0f, peak);
+
+    float3 res = rdx_oklab_to_ap1(float3(L_out, h_dir * C_out));
+    return rdx_clamp_ap1_gamut(res, peak);
 }
 
-// Smooth high-headroom RenoDRT rational highlight rolloff:
-// 1:1 linear through mid-gray (0.18), paper white (1.0), and bright diffuse highlights up to 65% of peak
-// (e.g. 520 nits on an 800-nit display), then C1-smooth rational shoulder reaching true peak cleanly.
-float rdx_renodrt_scalar(float x, float peak, float white_clip)
+// Effective curve parameters (0 = curve default)
+float rdx_eff_white_clip(float peak, float def_wc)
+{
+    float wc = (rdx_white_clip > 0.5f) ? rdx_white_clip : def_wc;
+    return max(wc, peak * 1.5f);
+}
+
+float rdx_eff_shoulder(float peak, float def_frac)
+{
+    float f = (rdx_shoulder_start > 0.05f) ? clamp(rdx_shoulder_start, 0.15f, 0.80f) : def_frac;
+    return min(peak * f, peak * 0.85f);
+}
+
+// 1. RenoDRT rational shoulder (v1.1: lowered default shoulder 0.65 -> 0.45*peak to eliminate dead-zone)
+float rdx_renodrt_scalar(float x, float peak)
 {
     x = max(x, 0.0f);
-    float shoulder = peak * 0.65f;
+    float shoulder = rdx_eff_shoulder(peak, 0.45f);
     if (x <= shoulder) return x;
     float d = max(peak - shoulder, 1e-4f);
-    float wc = max(white_clip, peak * 2.5f);
+    float wc = rdx_eff_white_clip(peak, max(10.0f, peak * 2.5f));
     float u = (x - shoulder) / d;
     float w = max((wc - shoulder) / d, 1.5f);
     float y = (u * (1.0f + u / (w * w))) / (1.0f + u);
@@ -228,18 +337,17 @@ float rdx_renodrt_scalar(float x, float peak, float white_clip)
 float3 rdx_tonemap_renodrt(float3 c, float peak, float blowout, float hue_corr)
 {
     float y = max(rdx_luma(c), 0.0f);
-    float y_tm = rdx_renodrt_scalar(y, peak, 10.0f);
+    float y_tm = rdx_renodrt_scalar(y, peak);
     float3 by_luma = (y > 1e-6f) ? (c * (y_tm / y)) : float3(0.0f, 0.0f, 0.0f);
     float3 by_chan = float3(
-        rdx_renodrt_scalar(c.r, peak, 10.0f),
-        rdx_renodrt_scalar(c.g, peak, 10.0f),
-        rdx_renodrt_scalar(c.b, peak, 10.0f)
+        rdx_renodrt_scalar(c.r, peak),
+        rdx_renodrt_scalar(c.g, peak),
+        rdx_renodrt_scalar(c.b, peak)
     );
     return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
 }
 
-// High-headroom ACES-inspired filmic curve: rich shadow toe (1.10), exact f(0.18)=0.18,
-// crisp midtone punch, and smooth shoulder scaling cleanly to true peak across 200-4000 nits.
+// 2. ACES Filmic: rich 1.10 shadow toe around 0.18, smooth 0.40*peak rational shoulder
 float rdx_aces_scalar(float x, float peak)
 {
     x = max(x, 0.0f);
@@ -249,10 +357,10 @@ float rdx_aces_scalar(float x, float peak)
         return 0.18f * pow(max(x / 0.18f, 0.0f), toe);
     }
     float xs = 0.18f + (x - 0.18f) * toe;
-    float sh = peak * 0.45f;
+    float sh = max(rdx_eff_shoulder(peak, 0.40f), min(0.18f, peak * 0.85f));
     if (xs <= sh) return xs;
     float d = max(peak - sh, 1e-4f);
-    float wc = max(12.0f, peak * 3.0f);
+    float wc = rdx_eff_white_clip(peak, max(12.0f, peak * 3.0f));
     float u = (xs - sh) / d;
     float w = max((wc - sh) / d, 1.5f);
     float y = (u * (1.0f + u / (w * w))) / (1.0f + u);
@@ -272,12 +380,11 @@ float3 rdx_tonemap_aces(float3 c, float peak, float blowout, float hue_corr)
     return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
 }
 
-// True Frostbite/RenoDX DICE HDR shoulder: 1:1 linear up to 50% of peak (400 nits on 800-nit display),
-// smooth C1 exponential rolloff to peak.
+// 3. DICE / Frostbite: 1:1 linear up to 50% of peak, C1 exponential rolloff to peak
 float rdx_dice_scalar(float x, float peak)
 {
     x = max(x, 0.0f);
-    float start = peak * 0.50f;
+    float start = rdx_eff_shoulder(peak, 0.50f);
     if (x <= start) return x;
     float d = max(peak - start, 1e-4f);
     return start + d * (1.0f - exp(-(x - start) / d));
@@ -296,15 +403,14 @@ float3 rdx_tonemap_dice(float3 c, float peak, float blowout, float hue_corr)
     return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
 }
 
-// Extended Reinhard: 1:1 linear through mid-gray (0.18) and diffuse white (0.35*peak),
-// soft classic Reinhard rolloff scaling cleanly to true peak across 200-4000 nits.
+// 4. Extended Reinhard (v1.1: fixed 1.0 cap bug so shoulder scales cleanly across 200-4000 nits)
 float rdx_reinhard_scalar(float x, float peak)
 {
     x = max(x, 0.0f);
-    float sh = min(peak * 0.35f, 1.0f);
+    float sh = rdx_eff_shoulder(peak, 0.35f);
     if (x <= sh) return x;
     float d = max(peak - sh, 1e-4f);
-    float wc = max(10.0f, peak * 2.5f);
+    float wc = rdx_eff_white_clip(peak, max(10.0f, peak * 2.5f));
     float u = (x - sh) / d;
     float w = max((wc - sh) / d, 1.5f);
     float y = (u * (1.0f + u / (w * w))) / (1.0f + u);
@@ -324,6 +430,54 @@ float3 rdx_tonemap_reinhard(float3 c, float peak, float blowout, float hue_corr)
     return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
 }
 
+// 5. Neutwo (RenoDX smooth C-infinity perceptual curve, unit slope f'(0)=1.0, exact f(wc)=peak)
+float rdx_neutwo_scalar(float x, float peak)
+{
+    x = max(x, 0.0f);
+    float p = max(peak, 1e-4f);
+    float wc = rdx_eff_white_clip(p, max(16.0f, p * 4.0f));
+    float r = p / wc;
+    float k = max(1.0f - r * r, 1e-4f);
+    float xp = x / p;
+    return min(x * rsqrt(1.0f + xp * xp * k), p);
+}
+
+float3 rdx_tonemap_neutwo(float3 c, float peak, float blowout, float hue_corr)
+{
+    float y = max(rdx_luma(c), 0.0f);
+    float y_tm = rdx_neutwo_scalar(y, peak);
+    float3 by_luma = (y > 1e-6f) ? (c * (y_tm / y)) : float3(0.0f, 0.0f, 0.0f);
+    float3 by_chan = float3(
+        rdx_neutwo_scalar(c.r, peak),
+        rdx_neutwo_scalar(c.g, peak),
+        rdx_neutwo_scalar(c.b, peak)
+    );
+    return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
+}
+
+// 6. Exponential Rolloff (RenoDX classic: exact 1:1 through paper white 1.0, C1 exp rolloff to peak)
+float rdx_exprolloff_scalar(float x, float peak)
+{
+    x = max(x, 0.0f);
+    float start = (rdx_shoulder_start > 0.05f) ? rdx_eff_shoulder(peak, 0.25f) : min(1.0f, peak * 0.50f);
+    if (x <= start) return x;
+    float d = max(peak - start, 1e-4f);
+    return start + d * (1.0f - exp(-(x - start) / d));
+}
+
+float3 rdx_tonemap_exprolloff(float3 c, float peak, float blowout, float hue_corr)
+{
+    float y = max(rdx_luma(c), 0.0f);
+    float y_tm = rdx_exprolloff_scalar(y, peak);
+    float3 by_luma = (y > 1e-6f) ? (c * (y_tm / y)) : float3(0.0f, 0.0f, 0.0f);
+    float3 by_chan = float3(
+        rdx_exprolloff_scalar(c.r, peak),
+        rdx_exprolloff_scalar(c.g, peak),
+        rdx_exprolloff_scalar(c.b, peak)
+    );
+    return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
+}
+
 float3 rdx_apply_user_grading(float3 c, float peak)
 {
     c = rdx_sanitize(c);
@@ -339,19 +493,19 @@ float3 rdx_apply_user_grading(float3 c, float peak)
         {
             y_new = pow(max(y_new / 0.18f, 1e-6f), max(rdx_contrast, 0.05f)) * 0.18f;
         }
-        // 3. Highlights (strictly monotonic above 0.18 — fixes H2 solarization)
+        // 3. Highlights (strictly monotonic above 0.18)
         if (abs(rdx_highlights - 1.0f) > 0.001f && y_new > 0.18f)
         {
             y_new = pow(y_new / 0.18f, max(rdx_highlights, 0.05f)) * 0.18f;
         }
-        // 4. Shadows (log-symmetric power below 0.18 — fixes L1)
+        // 4. Shadows (log-symmetric power below 0.18)
         if (abs(rdx_shadows - 1.0f) > 0.001f && y_new < 0.18f)
         {
             float s = saturate(y_new / 0.18f);
             float exp_s = exp2(1.0f - clamp(rdx_shadows, 0.0f, 2.0f));
             y_new = pow(s, exp_s) * 0.18f;
         }
-        // 5. Flare / Black-floor fix (gentle smooth toe to true 0.0 — L1)
+        // 5. Flare / Black-floor fix (smooth toe to true 0.0000 OLED black)
         if (rdx_flare > 0.001f)
         {
             float k = rdx_flare * 0.005f;
@@ -360,17 +514,17 @@ float3 rdx_apply_user_grading(float3 c, float peak)
         c *= (y_new / y);
     }
 
-    // 6. Saturation & Highlight Saturation (luma- & hue-safe — fixes M4)
+    // 6. Perceptual OKLab Saturation & Highlight Saturation (constant hue, zero AP1 twist)
     float y2 = rdx_luma(c);
     if (abs(rdx_saturation - 1.0f) > 0.001f)
     {
-        c = rdx_apply_saturation(c, y2, rdx_saturation);
+        c = rdx_apply_oklab_saturation(c, rdx_saturation);
     }
     if (abs(rdx_highlight_saturation - 1.0f) > 0.001f && y2 > 0.18f)
     {
         float hw = smoothstep(0.18f, max(peak, 1.0f), y2);
         float hs = lerp(1.0f, rdx_highlight_saturation, hw);
-        c = rdx_apply_saturation(c, y2, hs);
+        c = rdx_apply_oklab_saturation(c, hs);
     }
     return rdx_sanitize(c);
 }
@@ -1323,107 +1477,123 @@ void frag_main()
         if (rdx_flags > 0.5f && rdx_is_hdr)
         {
             int rdx_tm = (int)round(rdx_tone_map_type);
-            bool rdx_vanilla_dirty =
-                (abs(rdx_exposure - 1.0f) > 0.001f) ||
-                (abs(rdx_highlights - 1.0f) > 0.001f) ||
-                (abs(rdx_shadows - 1.0f) > 0.001f) ||
-                (abs(rdx_contrast - 1.0f) > 0.001f) ||
-                (abs(rdx_saturation - 1.0f) > 0.001f) ||
-                (abs(rdx_highlight_saturation - 1.0f) > 0.001f) ||
-                (rdx_blowout > 0.001f) ||
-                (rdx_flare > 0.001f) ||
-                (abs(rdx_game_nits - 203.0f) > 0.5f);
+            const float rdx_units_per_nit = 1.0f;
 
-            if (rdx_tm != 0 || rdx_vanilla_dirty)
+            float rdx_eff_peak = max(rdx_peak_nits, 100.0f);
+            float rdx_eff_game = clamp(rdx_game_nits, 50.0f, rdx_eff_peak);
+            float rdx_pw_units = rdx_eff_game * rdx_units_per_nit;
+            float rdx_peak_ratio = max(rdx_eff_peak / rdx_eff_game, 1.0f);
+            float rdx_base_pw = 203.0f * rdx_units_per_nit;
+            float3 rdx_vanilla = rdx_sanitize(rdx_out) / max(rdx_base_pw, 1e-4f);
+
+            if (rdx_tm == 0)
             {
-                // PS_Composite HDR output is always direct linear AP1 nits (1.0 = 1.0 cd/m^2,
-                // verified by 6c948c6e PQ encode multiplying by 1e-4). Using exact 1.0 avoids any
-                // discontinuous scale jump if LUT2 darkens during fades or overlays.
-                const float rdx_units_per_nit = 1.0f;
-
-                // Clamp effective paper white <= target peak so GameNits > PeakNits cannot exceed PeakNits (M1)
-                float rdx_eff_peak = max(rdx_peak_nits, 100.0f);
-                float rdx_eff_game = clamp(rdx_game_nits, 50.0f, rdx_eff_peak);
-                float rdx_pw_units = rdx_eff_game * rdx_units_per_nit;
-                float rdx_peak_ratio = max(rdx_eff_peak / rdx_eff_game, 1.0f);
-                float rdx_base_pw = 203.0f * rdx_units_per_nit;
-                float3 rdx_vanilla = rdx_sanitize(rdx_out) / max(rdx_base_pw, 1e-4f);
-
-                if (rdx_tm == 0)
+                // Vanilla+ mode: preserves native LUT2 curve + OKLab grading + exact peak clamp
+                float3 rdx_norm = rdx_apply_user_grading(rdx_vanilla, rdx_peak_ratio);
+                if (rdx_blowout > 0.001f)
                 {
-                    // Vanilla mode with user grading overrides
-                    float3 rdx_norm = rdx_apply_user_grading(rdx_vanilla, rdx_peak_ratio);
-                    if (rdx_blowout > 0.001f)
-                    {
-                        float y_v = max(rdx_luma(rdx_norm), 0.0f);
-                        float tv = saturate((y_v - 0.18f) / max(rdx_peak_ratio - 0.18f, 0.1f));
-                        rdx_norm = lerp(rdx_norm, float3(y_v, y_v, y_v), saturate(rdx_blowout * tv * tv));
-                    }
-                    rdx_out = clamp(rdx_norm, 0.0f, rdx_peak_ratio) * rdx_pw_units;
+                    float y_v = max(rdx_luma(rdx_norm), 0.0f);
+                    float tv = saturate((y_v - 0.18f) / max(rdx_peak_ratio - 0.18f, 0.1f));
+                    float3 lab_v = rdx_ap1_to_oklab(rdx_norm);
+                    lab_v.yz *= max(0.0f, 1.0f - saturate(rdx_blowout * tv * tv));
+                    rdx_norm = rdx_oklab_to_ap1(lab_v);
                 }
+                rdx_out = rdx_clamp_ap1_gamut(rdx_norm, rdx_peak_ratio) * rdx_pw_units;
+            }
+            else
+            {
+                // v1.1 Full-Range LUT2-Anchored RenoDX HDR Upgrade:
+                // Shadows & midtones (<= LUT2 diffuse white) stay 100% faithful to the title's
+                // LUT1+LUT2 grading (preserving Focus Mode, Pause Menu, and timecycle intent),
+                // while compressed highlights above diffuse white smoothly un-compress using
+                // pre-LUT2 linear scene energy so daylight skies/clouds/bloom/speculars scale
+                // cleanly up to full rdx_peak_nits instead of stalling in LUT2's ~510-nit rolloff.
+                float3 rdx_ungraded = rdx_sanitize(float3(asfloat(_3087), asfloat(_3086), asfloat(_3088)));
+                float3 rdx_pre_lut2 = rdx_sanitize(float3(0.18f * exp2(_232), 0.18f * exp2(_233), 0.18f * exp2(_234)) - 0.00310505204834044f);
+
+                float rdx_y_ug = rdx_luma(rdx_ungraded);
+                float rdx_y_gr = rdx_luma(rdx_pre_lut2);
+                float rdx_y_van = rdx_luma(rdx_vanilla);
+
+                // Beyond LUT1's 14-stop ceiling (~16..48), smoothly restore ungraded specular peak energy
+                float rdx_y_lin = rdx_y_gr;
+                if (rdx_y_ug > 16.0f && rdx_y_ug > rdx_y_gr)
+                {
+                    rdx_y_lin = lerp(rdx_y_gr, rdx_y_ug, smoothstep(16.0f, 48.0f, rdx_y_ug));
+                }
+
+                // Probe LUT2's actual diffuse-white gain (at scene 1.0) and ceiling peak on this frame
+                float rdx_uv_w1 = mad(_3374, 0.59508669376373291015625f, _3376);
+                float rdx_lut_w1 = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(rdx_uv_w1, rdx_uv_w1, rdx_uv_w1), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+                float rdx_lut_peak = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(1.0f, 1.0f, 1.0f), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+                float rdx_w1_scale = clamp(rdx_lut_w1, 0.1f, 1.5f);
+
+                // Exposure-match pre-LUT2 linear luminance & ungraded reference to LUT2's diffuse-white gain
+                float rdx_y_lin_matched = rdx_y_lin * rdx_w1_scale;
+
+                // Begin highlight uncompression smoothly just above LUT2's diffuse white (~140-210 nits)
+                // reaching full pre-LUT2 linear restoration by 65% of LUT2's ceiling (~500 nits on 800-nit screen).
+                // Dimmed Pause Menu & Focus Mode LUTs (lut_peak <= 1.6 or y <= sh_lo) stay 100% untouched.
+                float rdx_sh_lo = max(rdx_w1_scale * 1.05f, 0.65f);
+                float rdx_sh_hi = max(rdx_lut_peak * 0.65f, rdx_sh_lo + 0.65f);
+                float rdx_max_uncomp = clamp(max(rdx_peak_ratio / max(rdx_lut_peak, 1.0f) * 2.0f, 6.0f), 6.0f, 24.0f);
+                float3 rdx_graded_hdr = rdx_vanilla;
+                if (rdx_lut_peak > 1.6f && rdx_y_van > rdx_sh_lo && rdx_y_lin_matched > rdx_y_van)
+                {
+                    float rdx_uncomp_w = smoothstep(rdx_sh_lo, rdx_sh_hi, rdx_y_van);
+                    float rdx_y_restored = lerp(rdx_y_van, rdx_y_lin_matched, rdx_uncomp_w);
+                    float rdx_ratio = min(rdx_y_restored / rdx_y_van, rdx_max_uncomp);
+                    float rdx_y_capped = rdx_y_van * rdx_ratio;
+                    rdx_graded_hdr = rdx_vanilla * rdx_ratio;
+
+                    // Restore wide-gamut AP1 highlight chroma lost to LUT2's ACES highlight desaturation
+                    // using capped luminance + constant-luminance AP1 gamut safety (zero luma blowup/hue twist)
+                    if (rdx_y_gr > 1e-5f)
+                    {
+                        float3 rdx_pre_scaled = rdx_pre_lut2 * (rdx_y_capped / rdx_y_gr);
+                        float3 lab_g = rdx_ap1_to_oklab(rdx_graded_hdr);
+                        float3 lab_p = rdx_ap1_to_oklab(rdx_pre_scaled);
+                        float cp = length(lab_p.yz);
+                        float cg = length(lab_g.yz);
+                        if (cp > cg && cg > 1e-5f)
+                        {
+                            float c_blend = lerp(cg, cp, rdx_uncomp_w * 0.50f);
+                            lab_g.yz = (lab_g.yz / cg) * c_blend;
+                            float3 out_g = rdx_oklab_to_ap1(lab_g);
+                            float min_g = min(out_g.r, min(out_g.g, out_g.b));
+                            if (min_g < 0.0f)
+                            {
+                                float yg = max(rdx_luma(out_g), 0.0f);
+                                float tg = (yg > min_g + 1e-6f) ? saturate(yg / (yg - min_g)) : 0.0f;
+                                out_g = lerp(float3(yg, yg, yg), out_g, tg);
+                            }
+                            rdx_graded_hdr = max(out_g, 0.0f);
+                        }
+                    }
+                }
+
+                // Anchor ColorGradeStrength to LUT2's diffuse-white scale so lowering it never shifts exposure
+                float3 rdx_ungraded_matched = rdx_ungraded * rdx_w1_scale;
+                float3 rdx_scene = lerp(rdx_ungraded_matched, rdx_graded_hdr, saturate(rdx_color_grade_strength));
+
+                // Apply RenoDX grading before tone mapping
+                rdx_scene = rdx_apply_user_grading(rdx_scene, rdx_peak_ratio);
+
+                float3 rdx_mapped;
+                if (rdx_tm == 1)
+                    rdx_mapped = rdx_tonemap_renodrt(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 2)
+                    rdx_mapped = rdx_tonemap_aces(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 3)
+                    rdx_mapped = rdx_tonemap_dice(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 4)
+                    rdx_mapped = rdx_tonemap_reinhard(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 5)
+                    rdx_mapped = rdx_tonemap_neutwo(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
                 else
-                {
-                    // LUT2-anchored RenoDX HDR Upgrade:
-                    // Preserve 100% of the game's LUT1+LUT2 chromaticity, dynamic LUT transitions,
-                    // menu grading, and ACES highlight desaturation (rdx_vanilla), while smoothly
-                    // un-compressing LUT2's highlight shoulder above y_van > 0.5 using pre-LUT2 linear
-                    // scene energy so RenoDRT/ACES/DICE/Reinhard can scale peaks cleanly up to true
-                    // rdx_peak_nits (200-4000 nits) with clean dynamic transitions.
-                    float3 rdx_ungraded = rdx_sanitize(float3(asfloat(_3087), asfloat(_3086), asfloat(_3088)));
-                    float3 rdx_pre_lut2 = rdx_sanitize(float3(0.18f * exp2(_232), 0.18f * exp2(_233), 0.18f * exp2(_234)) - 0.00310505204834044f);
+                    rdx_mapped = rdx_tonemap_exprolloff(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
 
-                    float rdx_y_ug = rdx_luma(rdx_ungraded);
-                    float rdx_y_gr = rdx_luma(rdx_pre_lut2);
-                    float rdx_y_van = rdx_luma(rdx_vanilla);
-
-                    // Beyond LUT1's 14-stop ceiling (~16..48), smoothly restore ungraded specular peak energy
-                    float rdx_y_lin = rdx_y_gr;
-                    if (rdx_y_ug > 16.0f && rdx_y_ug > rdx_y_gr)
-                    {
-                        rdx_y_lin = lerp(rdx_y_gr, rdx_y_ug, smoothstep(16.0f, 48.0f, rdx_y_ug));
-                    }
-
-                    // Probe LUT2's actual neutral diffuse-white scale (at scene 1.0) and ceiling peak
-                    // on the current frame (2 constant texel fetches = L1 cache hit across all pixels).
-                    float rdx_uv_w1 = mad(_3374, 0.59508669376373291015625f, _3376);
-                    float rdx_lut_w1 = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(rdx_uv_w1, rdx_uv_w1, rdx_uv_w1), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
-                    float rdx_lut_peak = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(1.0f, 1.0f, 1.0f), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
-
-                    // Exposure-match pre-LUT2 linear luminance to LUT2's exact 1.0 diffuse-white output
-                    // so we never apply a +1 EV blow-out on mid-bright surfaces or transition flashes.
-                    float rdx_y_lin_matched = rdx_y_lin * clamp(rdx_lut_w1, 0.1f, 1.5f);
-
-                    // Un-compress ONLY LUT2's upper highlight ceiling (> 65% of LUT2's own peak,
-                    // e.g. > ~500 nits on an 800-nit display) so normal sunlit surfaces, dynamic LUT2
-                    // transitions, and menu grading stay 100% intact while true speculars scale to peak.
-                    float rdx_sh_lo = max(rdx_lut_peak * 0.65f, 1.5f);
-                    float rdx_sh_hi = max(rdx_lut_peak * 0.95f, rdx_sh_lo + 0.15f);
-                    float rdx_max_uncomp = clamp(max(rdx_peak_ratio / max(rdx_lut_peak, 1.0f) * 1.5f, 4.0f), 4.0f, 16.0f);
-                    float3 rdx_graded_hdr = rdx_vanilla;
-                    if (rdx_lut_peak > 1.5f && rdx_y_van > rdx_sh_lo && rdx_y_lin_matched > rdx_y_van)
-                    {
-                        float rdx_uncomp_w = smoothstep(rdx_sh_lo, rdx_sh_hi, rdx_y_van);
-                        float rdx_y_restored = lerp(rdx_y_van, rdx_y_lin_matched, rdx_uncomp_w);
-                        rdx_graded_hdr = rdx_vanilla * min(rdx_y_restored / rdx_y_van, rdx_max_uncomp);
-                    }
-
-                    float3 rdx_scene = lerp(rdx_ungraded, rdx_graded_hdr, saturate(rdx_color_grade_strength));
-
-                    // Apply RenoDX grading before tone mapping
-                    rdx_scene = rdx_apply_user_grading(rdx_scene, rdx_peak_ratio);
-
-                    float3 rdx_mapped;
-                    if (rdx_tm == 1)
-                        rdx_mapped = rdx_tonemap_renodrt(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
-                    else if (rdx_tm == 2)
-                        rdx_mapped = rdx_tonemap_aces(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
-                    else if (rdx_tm == 3)
-                        rdx_mapped = rdx_tonemap_dice(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
-                    else
-                        rdx_mapped = rdx_tonemap_reinhard(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
-
-                    rdx_out = rdx_mapped * rdx_pw_units;
-                }
+                rdx_out = rdx_mapped * rdx_pw_units;
             }
         }
         _3412 = asuint(rdx_out.x);

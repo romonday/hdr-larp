@@ -1,13 +1,14 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// larp-hdr.addon64 - RenoDX HDR Add-on for larp (ReShade 6+)
+// larp-hdr.addon64 v1.1.0 - RenoDX HDR Add-on for larp (ReShade 6+)
 // - Unlocks native HDR10 / scRGB presentation on larp-based builds and forks
 //   via Xbox GDK HDR GUID discovery + DXGI SetColorSpace1 (steps aside if LARP_HDR=1 is active).
-// - Injects a true pre-UI linear AP1 RenoDX tone mapper + grading + HDR vignette fix into
-//   all 12 PS_Composite* variants (Plain, DM, NMB, NMBDM, Noise, MaskedLUTs) via b13/space50.
-// - Hooks the final PQ display output shader (6c948c6e56430fb7) to bypass its downstream
-//   Reinhard highlight shoulder (eliminating double-tonemapping & the ~761-nit ceiling).
-// - Provides a native "RenoDX" tab inside the ReShade overlay with tone mapper selection,
-//   peak/paper-white calibration, grading sliders, presets, and live HDR diagnostics.
+// - Injects a true pre-UI linear AP1 RenoDX tone mapper + OKLab/OKLCh color science + full-range
+//   LUT2 highlight uncompression + HDR vignette fix into all 12 PS_Composite* variants
+//   (Plain, DM, NMB, NMBDM, Noise*, MaskedLUTs*) via b13/space50.
+// - Hooks final PQ display output (6c948c6e56430fb7) + HDR UI compositing (886e627be0526323) in
+//   lockstep to bypass downstream Reinhard shoulder (including Vanilla+), neutralize cb1 black_pt
+//   (0.04 nits) & integer-truncated contrast_s for true 0.0000 OLED blacks, and control UI Nits.
+// - Provides a native "RenoDX" tab inside the ReShade overlay with 7 tone mappers, independent
+//   Game & UI Nits, Shoulder Start / White Clip, OKLab grading sliders, presets, and diagnostics.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -69,30 +70,35 @@ static constexpr GUID kReShadeColorSpaceGuid = {
     0x018b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x05, 0xe5}
 };
 
-// Push-constant payload bound to register(b13, space50) in our RenoDX pixel shaders
+// Push-constant payload bound to register(b13, space50) in our RenoDX v1.1.0 pixel shaders
 struct RenoDXShaderData {
-    float tone_map_type;          // 0=Vanilla, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard
-    float peak_nits;              // Target display peak brightness (nits)
-    float game_nits;              // Paper white brightness (nits, ref 203)
-    uint32_t heap_view_slot;      // Host larp heap_view_slot (auto-detected from DXIL, default 606783)
-    float exposure;               // 1.0 = neutral
-    float highlights;             // 1.0 = neutral
-    float shadows;                // 1.0 = neutral
-    float contrast;               // 1.0 = neutral
-    float saturation;             // 1.0 = neutral
-    float highlight_saturation;   // 1.0 = neutral
-    float blowout;                // 0.0..1.0
-    float flare;                  // 0.0..1.0 (smooth black-floor fix)
-    float hue_correction;         // 0.0..1.0
-    float color_grade_strength;   // 0.0..1.0
-    float vignette_strength;      // 0.0..1.0 (0 = remove HDR vignette)
-    float flags;                  // 1.0 = active
+    float tone_map_type;          // [0] 0=Vanilla+, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard, 5=Neutwo, 6=ExpRolloff
+    float peak_nits;              // [1] Target display peak brightness (nits)
+    float game_nits;              // [2] Paper white brightness (nits, ref 203)
+    uint32_t heap_view_slot;      // [3] Host larp heap_view_slot (auto-detected from DXIL, default 606783)
+    float exposure;               // [4] 1.0 = neutral
+    float highlights;             // [5] 1.0 = neutral
+    float shadows;                // [6] 1.0 = neutral
+    float contrast;               // [7] 1.0 = neutral
+    float saturation;             // [8] 1.0 = neutral (OKLab)
+    float highlight_saturation;   // [9] 1.0 = neutral (OKLab)
+    float blowout;                // [10] 0.0..1.0 (OKLab)
+    float flare;                  // [11] 0.0..1.0 (smooth black-floor fix)
+    float hue_correction;         // [12] 0.0..1.0 (OKLCh hue preservation)
+    float color_grade_strength;   // [13] 0.0..1.0 (anchored LUT1+LUT2 strength)
+    float vignette_strength;      // [14] 0.0..1.0 (0 = remove HDR vignette)
+    float flags;                  // [15] 1.0 = active
+    float ui_nits;                // [16] Independent UI brightness (nits, <= 0 = game default)
+    float white_clip;             // [17] White clip in paper-white multiples (<= 0 = auto)
+    float shoulder_start;         // [18] Shoulder start fraction of peak (<= 0 = curve default)
+    float ui_flags;               // [19] 1.0 = 6c948c6e + 886e627b cb1 black_pt/contrast_s bypass synced
 };
-static_assert(sizeof(RenoDXShaderData) == 16 * sizeof(float), "RenoDXShaderData must be 16 floats");
+static_assert(sizeof(RenoDXShaderData) == 20 * sizeof(float), "RenoDXShaderData must be 20 floats");
 
 enum ShaderKind : uint8_t {
     kShaderComposite = 0,
     kShaderPqOutput  = 1,
+    kShaderUiHdr     = 2,
 };
 
 struct Config {
@@ -102,13 +108,16 @@ struct Config {
     float max_nits_override = 0.0f;     // <= 0 = auto-detect from display
     float max_ff_nits_override = 0.0f;  // <= 0 = auto-detect from display
     int send_metadata = 0;              // 0 = let Win11 DWM manage metadata (recommended), 1 = static HDR10 metadata
-    int enable_tonemapper_hook = 1;     // 1 = inject pre-UI RenoDX tonemapper + PQ shoulder bypass
+    int enable_tonemapper_hook = 1;     // 1 = inject pre-UI RenoDX tonemapper + PQ/UI hooks
 
     // RenoDX Tone Mapping & Color Grading
     int enabled = 1;                    // Master RenoDX toggle
-    int tone_map_type = 1;              // 0=Vanilla, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard
+    int tone_map_type = 1;              // 0=Vanilla+, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard, 5=Neutwo, 6=ExpRolloff
     float peak_nits = 0.0f;             // <= 0 = auto-sync with detected display max nits
     float game_nits = 203.0f;           // Paper white (nits)
+    float ui_nits = 0.0f;               // <= 0 = game default; > 0 = independent UI brightness (nits)
+    float white_clip = 0.0f;            // <= 0 = curve auto; > 0 = white clip (paper-white multiples)
+    float shoulder_start = 0.0f;        // <= 0 = curve auto; > 0 = shoulder fraction of peak (0.15..0.80)
     float exposure = 1.0f;
     float highlights = 1.0f;
     float shadows = 1.0f;
@@ -117,7 +126,7 @@ struct Config {
     float highlight_saturation = 1.0f;
     float blowout = 0.0f;
     float flare = 0.0f;
-    float hue_correction = 0.5f;
+    float hue_correction = 0.75f;       // OKLCh hue preservation (0.75 = <1.5 deg hue error on bright sunsets)
     float color_grade_strength = 1.0f;
     float vignette_strength = 0.0f;     // Default 0.0 in Reference preset to eliminate arched HDR vignette
 };
@@ -162,10 +171,11 @@ int g_last_sc_format = 0;
 int g_last_sc_colorspace = 0;
 uint32_t g_last_rs_colorspace = 0;
 
-// Formal C++20 UB-free atomic seqlock snapshot of RenoDXShaderData (fixes M6 & L1)
+// Formal C++20 UB-free atomic seqlock snapshot of RenoDXShaderData (20 DWORDs)
+static constexpr size_t kShaderDataWords = 20;
 std::mutex g_shader_data_write_mutex;
 std::atomic<uint64_t> g_shader_data_seq{0};
-std::atomic<uint32_t> g_shader_data_words[16]{};
+std::atomic<uint32_t> g_shader_data_words[kShaderDataWords]{};
 
 std::atomic<bool> g_hook_installed{false};
 std::atomic<bool> g_hdr_applied{false};
@@ -181,8 +191,11 @@ AtomicTrackedPso g_renodx_psos[kMaxTrackedPsos];
 std::atomic<uint32_t> g_renodx_pso_highwater{0};
 std::atomic<uint32_t> g_comp_pso_count{0};
 std::atomic<uint32_t> g_pq_pso_count{0};
+std::atomic<uint32_t> g_ui_pso_count{0};
+std::atomic<bool>     g_ui_synced_frame{false}; // Latched per-frame on present so 886e627b & 6c948c6e never disagree mid-frame
 std::atomic<uint64_t> g_comp_draw_count{0};
 std::atomic<uint64_t> g_pq_draw_count{0};
+std::atomic<uint64_t> g_ui_draw_count{0};
 std::atomic<uint32_t> g_detected_heap_view_slot{606783u};
 
 // Thread-local staging buffers for create_pipeline_layout & create_pipeline -> init_pipeline
@@ -247,9 +260,13 @@ bool matches_pq_dxbc_signature(const void *code, size_t code_size) {
            matches_ps_dxbc_signature(code, code_size, 8000u, 16000u, kPqDxcIsg1Hash, kPqDxcOsg1Hash);
 }
 
+bool matches_ui_dxbc_signature(const void *code, size_t code_size) {
+    return matches_ps_dxbc_signature(code, code_size, 4000u, 12000u, kUiIsg1Hash, kUiOsg1Hash);
+}
+
 // Lightweight, bounds-checked LLVM 3.7 DXIL bitcode analyzer:
 // - Verifies PS_Composite unique table offsets (576, 992, 1216, 1248, 1280, 1344) -> 0 false positives on any fork
-// - Detects exact DM (+960: add_960 >= 2), NMB (+320), and MaskedLUTs (+1088) flags on ANY larp fork
+// - Detects exact DM (+960: add_960 >= 2), NMB (+320), MaskedLUTs (+1088), and Noise (+608: add_608 >= 2) flags
 // - Extracts the host fork's exact heap_view_slot (constant in [100000..999998], e.g. 606783)
 struct DxilAnalysis {
     bool parsed = false;
@@ -257,6 +274,7 @@ struct DxilAnalysis {
     bool has_dm = false;
     bool has_nmb = false;
     bool has_mlut = false;
+    bool has_noise = false;
     uint32_t heap_view_slot = 0;
 };
 
@@ -345,8 +363,10 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     uint32_t hv_count = 0;
     int64_t val_idx = 0;
     int64_t id_960 = -1;
+    int64_t id_96 = -1;
     int64_t fn_inst_idx = 0;
     uint32_t add_960_cnt = 0;
+    uint32_t add_96_cnt = 0;
     bool in_fn = false;
 
     auto read_abbrev_def = [&](std::vector<BcAbbrevOp> &ops) -> bool {
@@ -475,6 +495,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             if (sv == 320) out.has_nmb = true;
                             else if (sv == 1088) out.has_mlut = true;
                             else if (sv == 960 && id_960 < 0 && !in_fn) id_960 = val_idx;
+                            else if (sv == 96 && id_96 < 0 && !in_fn) id_96 = val_idx;
                             else if (sv == 576) comp_mask |= 1u << 0;
                             else if (sv == 992) comp_mask |= 1u << 1;
                             else if (sv == 1216) comp_mask |= 1u << 2;
@@ -491,10 +512,11 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                         else ++val_idx;
                     }
                 } else if (cur_bid == 12) {
-                    if (code == 2u && rec.size() >= 3 && rec[2] == 0u && id_960 >= 0) {
+                    if (code == 2u && rec.size() >= 3 && rec[2] == 0u) {
                         const int64_t a = fn_inst_idx - static_cast<int64_t>(rec[0]);
                         const int64_t b_op = fn_inst_idx - static_cast<int64_t>(rec[1]);
-                        if (a == id_960 || b_op == id_960) ++add_960_cnt;
+                        if (id_960 >= 0 && (a == id_960 || b_op == id_960)) ++add_960_cnt;
+                        if (id_96 >= 0 && (a == id_96 || b_op == id_96)) ++add_96_cnt;
                     }
                     if (code != 1u && code != 10u && code != 11u && code != 12u && code != 15u &&
                         code != 24u && code != 31u && code != 32u && code != 35u && code != 36u &&
@@ -510,6 +532,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     out.parsed = !r.eof;
     out.has_comp_sig = (comp_mask == 0x3Fu);
     out.has_dm = (add_960_cnt >= 2u);
+    out.has_noise = (add_96_cnt >= 2u) || out.has_mlut;
     if (hv_count == 1u) out.heap_view_slot = hv_candidate;
     return out;
 }
@@ -597,19 +620,24 @@ RenoDXShaderData compute_shader_data(const Config &cfg, const DisplayCaps &caps)
     d.color_grade_strength = cfg.color_grade_strength;
     d.vignette_strength = cfg.vignette_strength;
     d.flags = cfg.enabled ? 1.0f : 0.0f;
+    d.ui_nits = (cfg.ui_nits > 0.5f) ? std::clamp(cfg.ui_nits, 50.0f, 500.0f) : 0.0f;
+    d.white_clip = (cfg.white_clip > 0.5f) ? std::clamp(cfg.white_clip, 4.0f, 50.0f) : 0.0f;
+    d.shoulder_start = (cfg.shoulder_start > 0.05f) ? std::clamp(cfg.shoulder_start, 0.15f, 0.80f) : 0.0f;
+    d.ui_flags = 0.0f; // Dynamically populated per bind when 6c948c6e + 886e627b are both active in HDR
     return d;
 }
 
 void publish_shader_data_from(const Config &cfg, const DisplayCaps &caps) {
     const RenoDXShaderData d = compute_shader_data(cfg, caps);
-    uint32_t words[16];
+    uint32_t words[kShaderDataWords];
     static_assert(sizeof(words) == sizeof(RenoDXShaderData), "word array must match RenoDXShaderData");
     std::memcpy(words, &d, sizeof(words));
 
     std::lock_guard<std::mutex> wlock(g_shader_data_write_mutex);
     const uint64_t seq = g_shader_data_seq.load(std::memory_order_relaxed);
-    g_shader_data_seq.store(seq + 1, std::memory_order_release);
-    for (size_t i = 0; i < 16; ++i) {
+    g_shader_data_seq.store(seq + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    for (size_t i = 0; i < kShaderDataWords; ++i) {
         g_shader_data_words[i].store(words[i], std::memory_order_relaxed);
     }
     g_shader_data_seq.store(seq + 2, std::memory_order_release);
@@ -634,11 +662,11 @@ void publish_shader_data() {
 }
 
 RenoDXShaderData read_shader_data_lockfree() {
-    uint32_t words[16];
+    uint32_t words[kShaderDataWords];
     for (;;) {
         const uint64_t s1 = g_shader_data_seq.load(std::memory_order_acquire);
         if (s1 & 1u) continue;
-        for (size_t i = 0; i < 16; ++i) {
+        for (size_t i = 0; i < kShaderDataWords; ++i) {
             words[i] = g_shader_data_words[i].load(std::memory_order_relaxed);
         }
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -664,6 +692,9 @@ void save_config_to_ini(const Config &c) {
     write_ini_int(ini.c_str(), L"RenoDX", L"ToneMapType", c.tone_map_type);
     write_ini_float(ini.c_str(), L"RenoDX", L"PeakNits", c.peak_nits);
     write_ini_float(ini.c_str(), L"RenoDX", L"GameNits", c.game_nits);
+    write_ini_float(ini.c_str(), L"RenoDX", L"UiNits", c.ui_nits);
+    write_ini_float(ini.c_str(), L"RenoDX", L"WhiteClip", c.white_clip);
+    write_ini_float(ini.c_str(), L"RenoDX", L"ShoulderStart", c.shoulder_start);
     write_ini_float(ini.c_str(), L"RenoDX", L"Exposure", c.exposure);
     write_ini_float(ini.c_str(), L"RenoDX", L"Highlights", c.highlights);
     write_ini_float(ini.c_str(), L"RenoDX", L"Shadows", c.shadows);
@@ -695,10 +726,16 @@ void load_config() {
             g_cfg.enable_tonemapper_hook = GetPrivateProfileIntW(L"HDR", L"EnableTonemapperHook", 1, ini.c_str());
 
             g_cfg.enabled = GetPrivateProfileIntW(L"RenoDX", L"Enabled", 1, ini.c_str());
-            g_cfg.tone_map_type = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"RenoDX", L"ToneMapType", 1, ini.c_str())), 0, 4);
+            g_cfg.tone_map_type = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"RenoDX", L"ToneMapType", 1, ini.c_str())), 0, 6);
             const float ini_peak = read_ini_float(ini.c_str(), L"RenoDX", L"PeakNits", 0.0f);
             g_cfg.peak_nits = (ini_peak <= 0.0f) ? 0.0f : std::clamp(ini_peak, 200.0f, 4000.0f);
             g_cfg.game_nits = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"GameNits", 203.0f), 80.0f, 500.0f);
+            const float ini_ui = read_ini_float(ini.c_str(), L"RenoDX", L"UiNits", 0.0f);
+            g_cfg.ui_nits = (ini_ui <= 0.5f) ? 0.0f : std::clamp(ini_ui, 50.0f, 500.0f);
+            const float ini_wc = read_ini_float(ini.c_str(), L"RenoDX", L"WhiteClip", 0.0f);
+            g_cfg.white_clip = (ini_wc <= 0.5f) ? 0.0f : std::clamp(ini_wc, 4.0f, 50.0f);
+            const float ini_sh = read_ini_float(ini.c_str(), L"RenoDX", L"ShoulderStart", 0.0f);
+            g_cfg.shoulder_start = (ini_sh <= 0.05f) ? 0.0f : std::clamp(ini_sh, 0.15f, 0.80f);
             g_cfg.exposure = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Exposure", 1.0f), 0.0f, 2.0f);
             g_cfg.highlights = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Highlights", 1.0f), 0.0f, 2.0f);
             g_cfg.shadows = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Shadows", 1.0f), 0.0f, 2.0f);
@@ -707,7 +744,7 @@ void load_config() {
             g_cfg.highlight_saturation = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"HighlightSaturation", 1.0f), 0.0f, 2.0f);
             g_cfg.blowout = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Blowout", 0.0f), 0.0f, 1.0f);
             g_cfg.flare = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Flare", 0.0f), 0.0f, 1.0f);
-            g_cfg.hue_correction = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"HueCorrection", 0.5f), 0.0f, 1.0f);
+            g_cfg.hue_correction = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"HueCorrection", 0.75f), 0.0f, 1.0f);
             g_cfg.color_grade_strength = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"ColorGradeStrength", 1.0f), 0.0f, 1.0f);
             g_cfg.vignette_strength = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"VignetteStrength", 0.0f), 0.0f, 1.0f);
             copy = g_cfg;
@@ -1084,15 +1121,26 @@ void apply_hdr_colorspace(reshade::api::swapchain *swapchain, const char *reason
                 }
             }
         } else {
+            const auto rs_cs = swapchain->get_color_space();
+            const bool native_hdr_active =
+                is_hdr_fmt &&
+                (rs_cs == reshade::api::color_space::hdr10_pq ||
+                 rs_cs == reshade::api::color_space::scrgb);
             {
                 std::lock_guard<std::mutex> lock(g_caps_mutex);
                 g_last_sc_width = desc.Width;
                 g_last_sc_height = desc.Height;
                 g_last_sc_format = static_cast<int>(desc.Format);
-                g_last_sc_colorspace = static_cast<int>(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-                g_last_rs_colorspace = static_cast<uint32_t>(swapchain->get_color_space());
+                g_last_sc_colorspace = native_hdr_active
+                                           ? static_cast<int>(target_cs)
+                                           : static_cast<int>(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                g_last_rs_colorspace = static_cast<uint32_t>(rs_cs);
             }
-            if (g_hdr_applied.exchange(false, std::memory_order_relaxed)) {
+            if (native_hdr_active) {
+                g_hdr_applied.store(true, std::memory_order_relaxed);
+                log_info("(%s) SwapChain %ux%u fmt=%d -> Native HDR already active (ReShade cs=%u); keeping host color space",
+                         reason, desc.Width, desc.Height, static_cast<int>(desc.Format), static_cast<unsigned>(rs_cs));
+            } else if (g_hdr_applied.exchange(false, std::memory_order_relaxed)) {
                 DXGI_COLOR_SPACE_TYPE sdr_cs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
                 HRESULT hr_set = sc3->SetColorSpace1(sdr_cs);
                 if (SUCCEEDED(hr_set)) {
@@ -1120,6 +1168,14 @@ void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize) {
     apply_hdr_colorspace(swapchain, resize ? "resize" : "init_swapchain");
 }
 
+// Latch lockstep CB1 true-black sync once per frame boundary so 886e627b and 6c948c6e never disagree mid-frame
+void on_present(reshade::api::command_queue *, reshade::api::swapchain *, const reshade::api::rect *, const reshade::api::rect *, uint32_t, const reshade::api::rect *) {
+    const bool synced = g_hdr_applied.load(std::memory_order_relaxed) &&
+                        g_pq_pso_count.load(std::memory_order_relaxed) > 0u &&
+                        g_ui_pso_count.load(std::memory_order_relaxed) > 0u;
+    g_ui_synced_frame.store(synced, std::memory_order_relaxed);
+}
+
 // ---------------------------------------------------------------------------
 // Pre-UI RenoDX Tonemapper (all 12 PS_Composite*) + Final PQ Output (6c948c6e)
 // ---------------------------------------------------------------------------
@@ -1133,6 +1189,7 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
     bool has_pixel_stage = false;
     bool has_disallowed_stage = false;
     bool has_ps_ud = false;
+    uint32_t ps_ud_count = 0;
     bool has_ps_t252 = false;
     bool has_ps_t253 = false;
     uint32_t ps_other_params = 0;
@@ -1163,6 +1220,7 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
                     p.push_constants.dx_register_space == 0u &&
                     p.push_constants.count >= 9u && p.push_constants.count <= 16u) {
                     has_ps_ud = true;
+                    ps_ud_count = p.push_constants.count;
                 } else {
                     ++ps_other_params;
                 }
@@ -1211,15 +1269,17 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
         }
     }
 
-    // Narrowly match only the exact pixel root-signature shape shared by PS_Composite* (3 static samplers)
-    // and 6c948c6e PQ output (1 static sampler): pixel b0/space0 (UserData) + t252/space1 + t253/space1 only.
-    // Leaves ~99% of graphics/compute PSOs untouched so on-disk pipeline caches stay valid.
+    // Narrowly match only the exact pixel root-signature shapes shared by:
+    // - PS_Composite* (b0/space0 + t252 + t253 + 3 static samplers)
+    // - 6c948c6e PQ output (b0/space0 + t252 + t253 + 1 static sampler)
+    // - 886e627b HDR UI composite (b0/space0 + t252 + 1 static sampler, no t253)
+    const bool match_comp_or_pq = has_ps_t252 && has_ps_t253 && (ps_static_samplers == 1u || ps_static_samplers == 3u);
+    const bool match_ui_hdr = has_ps_t252 && !has_ps_t253 && (ps_static_samplers == 1u) && (ps_ud_count == 12u) && (param_count <= 7u);
     if (!has_pixel_stage || has_disallowed_stage ||
-        !has_ps_ud || !has_ps_t252 || !has_ps_t253 ||
+        !has_ps_ud || (!match_comp_or_pq && !match_ui_hdr) ||
         ps_other_params != 0u ||
-        (ps_static_samplers != 1u && ps_static_samplers != 3u) ||
         param_count > 10u ||
-        (est_dwords + 16u) > 64u) {
+        (est_dwords + static_cast<uint32_t>(kShaderDataWords)) > 64u) {
         return false;
     }
 
@@ -1229,7 +1289,7 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
     extra.push_constants.binding = 0;
     extra.push_constants.dx_register_index = 13;
     extra.push_constants.dx_register_space = 50;
-    extra.push_constants.count = 16;
+    extra.push_constants.count = static_cast<uint32_t>(kShaderDataWords);
     extra.push_constants.visibility = reshade::api::shader_stage::pixel;
     tl_layout_params.push_back(extra);
 
@@ -1238,7 +1298,7 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
     return true;
 }
 
-// M7: Inspect finalized `params` directly instead of relying on thread_local state that could leak on failed creation
+// Inspect finalized `params` directly instead of relying on thread_local state
 void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count, const reshade::api::pipeline_layout_param *params, reshade::api::pipeline_layout layout) {
     if (!device || device->get_api() != reshade::api::device_api::d3d12) return;
     if (layout.handle == 0 || !params) return;
@@ -1248,7 +1308,7 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
         if (p.type == reshade::api::pipeline_layout_param_type::push_constants &&
             p.push_constants.dx_register_index == 13 &&
             p.push_constants.dx_register_space == 50 &&
-            p.push_constants.count >= 16) {
+            p.push_constants.count >= static_cast<uint32_t>(kShaderDataWords)) {
             std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
             g_layout_param_index[layout.handle] = i;
             return;
@@ -1263,15 +1323,30 @@ void on_destroy_pipeline_layout(reshade::api::device *, reshade::api::pipeline_l
 }
 
 void select_composite_dxil(uint8_t variant_flags, const void *&out_code, size_t &out_size) {
-    switch (variant_flags & 7u) {
-        case 1u: out_code = kRenoDxCompDM;        out_size = sizeof(kRenoDxCompDM);        break;
-        case 2u: out_code = kRenoDxCompNMB;       out_size = sizeof(kRenoDxCompNMB);       break;
-        case 3u: out_code = kRenoDxCompNMBDM;     out_size = sizeof(kRenoDxCompNMBDM);     break;
-        case 4u: out_code = kRenoDxCompMLUT;      out_size = sizeof(kRenoDxCompMLUT);      break;
-        case 5u: out_code = kRenoDxCompMLUTDM;    out_size = sizeof(kRenoDxCompMLUTDM);    break;
-        case 6u: out_code = kRenoDxCompMLUTNMB;   out_size = sizeof(kRenoDxCompMLUTNMB);   break;
-        case 7u: out_code = kRenoDxCompMLUTNMBDM; out_size = sizeof(kRenoDxCompMLUTNMBDM); break;
-        default: out_code = kRenoDxCompPlain;     out_size = sizeof(kRenoDxCompPlain);     break;
+    const uint8_t dm_nmb = variant_flags & 3u;
+    if (variant_flags & 4u) {
+        // MaskedLUTs (+Noise)
+        switch (dm_nmb) {
+            case 1u: out_code = kRenoDxCompMLUTDM;    out_size = sizeof(kRenoDxCompMLUTDM);    break;
+            case 2u: out_code = kRenoDxCompMLUTNMB;   out_size = sizeof(kRenoDxCompMLUTNMB);   break;
+            case 3u: out_code = kRenoDxCompMLUTNMBDM; out_size = sizeof(kRenoDxCompMLUTNMBDM); break;
+            default: out_code = kRenoDxCompMLUT;      out_size = sizeof(kRenoDxCompMLUT);      break;
+        }
+    } else if (variant_flags & 8u) {
+        // Noise (film grain)
+        switch (dm_nmb) {
+            case 1u: out_code = kRenoDxCompNoiseDM;    out_size = sizeof(kRenoDxCompNoiseDM);    break;
+            case 2u: out_code = kRenoDxCompNoiseNMB;   out_size = sizeof(kRenoDxCompNoiseNMB);   break;
+            case 3u: out_code = kRenoDxCompNoiseNMBDM; out_size = sizeof(kRenoDxCompNoiseNMBDM); break;
+            default: out_code = kRenoDxCompNoise;      out_size = sizeof(kRenoDxCompNoise);      break;
+        }
+    } else {
+        switch (dm_nmb) {
+            case 1u: out_code = kRenoDxCompDM;    out_size = sizeof(kRenoDxCompDM);    break;
+            case 2u: out_code = kRenoDxCompNMB;   out_size = sizeof(kRenoDxCompNMB);   break;
+            case 3u: out_code = kRenoDxCompNMBDM; out_size = sizeof(kRenoDxCompNMBDM); break;
+            default: out_code = kRenoDxCompPlain; out_size = sizeof(kRenoDxCompPlain); break;
+        }
     }
 }
 
@@ -1292,7 +1367,7 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         uint8_t kind = kShaderComposite;
         uint8_t variant_flags = 0;
 
-        // 1. Check final PQ display output shader (6c948c6e56430fb7 — H2: all larp forks + ISG1/OSG1 fallback)
+        // 1. Check final PQ display output shader (6c948c6e56430fb7)
         bool pq_size_hit = false;
         for (const auto &entry : kKnownPqShaders) {
             if (sz == entry.size) {
@@ -1315,8 +1390,33 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
             kind = kShaderPqOutput;
         }
 
+        // 2. Check HDR UI compositing shader (886e627be0526323)
         if (!matched) {
-            // 2. Check known PS_Composite* hashes (shader-replace + 12 larp-dilih + 12 standard larp/cnf)
+            bool ui_size_hit = false;
+            for (const auto &entry : kKnownUiShaders) {
+                if (sz == entry.size) {
+                    ui_size_hit = true;
+                    break;
+                }
+            }
+            if (ui_size_hit) {
+                const uint64_t h = fnv1a64(shader->code, sz);
+                for (const auto &entry : kKnownUiShaders) {
+                    if (sz == entry.size && h == entry.hash) {
+                        matched = true;
+                        kind = kShaderUiHdr;
+                        break;
+                    }
+                }
+            }
+            if (!matched && matches_ui_dxbc_signature(shader->code, sz)) {
+                matched = true;
+                kind = kShaderUiHdr;
+            }
+        }
+
+        if (!matched) {
+            // 3. Check known PS_Composite* hashes (shader-replace + 12 larp-dilih + 12 standard larp/cnf)
             bool size_hit = false;
             for (const auto &entry : kKnownCompositeShaders) {
                 if (sz == entry.size) {
@@ -1335,23 +1435,24 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                     }
                 }
             }
-            // 3. Universal DXBC ISG1/OSG1 + DXIL bitcode analyzer for any larp fork (exact DM/NMB/MLUT + heap_view_slot)
+            // 4. Universal DXBC ISG1/OSG1 + DXIL bitcode analyzer for any larp fork (exact DM/NMB/MLUT/Noise + heap_view_slot)
             if (!matched && matches_composite_dxbc_signature(shader->code, sz)) {
                 const DxilAnalysis dx = analyze_ps_dxil(shader->code, sz);
                 if (dx.parsed && dx.has_comp_sig) {
                     matched = true;
                     kind = kShaderComposite;
-                    variant_flags = (dx.has_dm ? 1u : 0u) | (dx.has_nmb ? 2u : 0u) | (dx.has_mlut ? 4u : 0u);
+                    variant_flags = (dx.has_dm ? 1u : 0u) | (dx.has_nmb ? 2u : 0u) |
+                                    (dx.has_mlut ? 4u : 0u) | (dx.has_noise ? 8u : 0u);
                     if (dx.heap_view_slot != 0u) {
                         const uint32_t prev = g_detected_heap_view_slot.exchange(dx.heap_view_slot, std::memory_order_relaxed);
                         if (prev != dx.heap_view_slot) {
                             log_info("Auto-detected host heap_view_slot=%u (was %u)", dx.heap_view_slot, prev);
                         }
                     }
-                    log_info("PS_Composite matched via DXIL analyzer (size=%zu, hash=0x%016llX, variant=%u [DM=%u NMB=%u MLUT=%u], heap_slot=%u)",
+                    log_info("PS_Composite matched via DXIL analyzer (size=%zu, hash=0x%016llX, variant=%u [DM=%u NMB=%u MLUT=%u NOISE=%u], heap_slot=%u)",
                              sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)),
                              static_cast<unsigned>(variant_flags),
-                             dx.has_dm ? 1u : 0u, dx.has_nmb ? 1u : 0u, dx.has_mlut ? 1u : 0u,
+                             dx.has_dm ? 1u : 0u, dx.has_nmb ? 1u : 0u, dx.has_mlut ? 1u : 0u, dx.has_noise ? 1u : 0u,
                              dx.heap_view_slot);
                 }
             }
@@ -1359,13 +1460,14 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
 
         if (!matched) return false;
 
-        // Also detect host heap_view_slot from hash-matched shaders (e.g. PQ output or known fork hashes)
-        if (kind == kShaderPqOutput) {
+        // Also detect host heap_view_slot from PQ or UI shaders
+        if (kind == kShaderPqOutput || kind == kShaderUiHdr) {
             const DxilAnalysis dx = analyze_ps_dxil(shader->code, sz);
             if (dx.parsed && dx.heap_view_slot != 0u) {
                 const uint32_t prev = g_detected_heap_view_slot.exchange(dx.heap_view_slot, std::memory_order_relaxed);
                 if (prev != dx.heap_view_slot) {
-                    log_info("Auto-detected host heap_view_slot=%u from PQ shader (was %u)", dx.heap_view_slot, prev);
+                    log_info("Auto-detected host heap_view_slot=%u from %s shader (was %u)",
+                             dx.heap_view_slot, kind == kShaderPqOutput ? "PQ" : "UI", prev);
                 }
             }
         }
@@ -1377,14 +1479,17 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
             if (it != g_layout_param_index.end()) param_idx = it->second;
         }
         if (param_idx == UINT32_MAX) {
-            log_warn("Matched %s pixel shader (size=%zu), but its root signature lacks b13/space50; skipping.",
-                     kind == kShaderPqOutput ? "PQ-output" : "PS_Composite", sz);
+            const char *kname = (kind == kShaderPqOutput) ? "PQ-output" : ((kind == kShaderUiHdr) ? "HDR-UI" : "PS_Composite");
+            log_warn("Matched %s pixel shader (size=%zu), but its root signature lacks b13/space50; skipping.", kname, sz);
             return false;
         }
 
         if (kind == kShaderPqOutput) {
             shader->code = kRenoDxPq6c94;
             shader->code_size = sizeof(kRenoDxPq6c94);
+        } else if (kind == kShaderUiHdr) {
+            shader->code = kRenoDxUi886e;
+            shader->code_size = sizeof(kRenoDxUi886e);
         } else {
             const void *rep_code = nullptr;
             size_t rep_size = 0;
@@ -1428,6 +1533,8 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 }
                 if (kind == kShaderPqOutput) {
                     g_pq_pso_count.fetch_add(1, std::memory_order_relaxed);
+                } else if (kind == kShaderUiHdr) {
+                    g_ui_pso_count.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     g_comp_pso_count.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1435,8 +1542,11 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
             }
         }
         if (stored) {
+            const char *kdesc = (kind == kShaderPqOutput)
+                                    ? "PQ output & cb1 fix"
+                                    : ((kind == kShaderUiHdr) ? "HDR UI brightness hook" : "pre-UI tonemapper");
             log_info("Injected RenoDX %s (variant=%u) into PSO (handle=0x%llX, root_param=%u)",
-                     kind == kShaderPqOutput ? "PQ shoulder bypass" : "pre-UI tonemapper",
+                     kdesc,
                      static_cast<unsigned>(variant),
                      static_cast<unsigned long long>(pipeline.handle),
                      param_idx);
@@ -1470,6 +1580,8 @@ void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline
             g_renodx_psos[i].pipeline_handle.store(0, std::memory_order_release);
             if (kind == kShaderPqOutput) {
                 g_pq_pso_count.fetch_sub(1, std::memory_order_relaxed);
+            } else if (kind == kShaderUiHdr) {
+                g_ui_pso_count.fetch_sub(1, std::memory_order_relaxed);
             } else {
                 g_comp_pso_count.fetch_sub(1, std::memory_order_relaxed);
             }
@@ -1522,7 +1634,11 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
             if (cmd_list && layout.handle != 0 && param_idx != UINT32_MAX) {
                 RenoDXShaderData data = read_shader_data_lockfree();
                 data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
-                cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, param_idx, 0, 16, &data);
+                const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
+                if (!hdr_on) data.ui_nits = 0.0f;
+                data.ui_flags = (hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
+                cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, param_idx, 0,
+                                         static_cast<uint32_t>(kShaderDataWords), &data);
                 if (st) {
                     st->layout_handle = layout.handle;
                     st->param_index = param_idx;
@@ -1531,6 +1647,8 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
                 }
                 if (kind == kShaderPqOutput) {
                     g_pq_draw_count.fetch_add(1, std::memory_order_relaxed);
+                } else if (kind == kShaderUiHdr) {
+                    g_ui_draw_count.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     g_comp_draw_count.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1555,7 +1673,11 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
     if (st->layout_handle == layout.handle && layout_param != st->param_index) {
         RenoDXShaderData data = read_shader_data_lockfree();
         data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
-        cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, st->param_index, 0, 16, &data);
+        const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
+        if (!hdr_on) data.ui_nits = 0.0f;
+        data.ui_flags = (hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
+        cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, st->param_index, 0,
+                                 static_cast<uint32_t>(kShaderDataWords), &data);
     }
 }
 
@@ -1574,6 +1696,8 @@ const char *colorspace_name(int cs) {
 void apply_preset(Config &c, int preset_id) {
     c.enabled = 1;
     c.game_nits = 203.0f;
+    c.white_clip = 0.0f;
+    c.shoulder_start = 0.0f;
     c.exposure = 1.0f;
     c.highlights = 1.0f;
     c.shadows = 1.0f;
@@ -1582,28 +1706,35 @@ void apply_preset(Config &c, int preset_id) {
     c.highlight_saturation = 1.0f;
     c.blowout = 0.0f;
     c.flare = 0.0f;
-    c.hue_correction = 0.5f;
+    c.hue_correction = 0.75f;
     c.color_grade_strength = 1.0f;
     switch (preset_id) {
         case 0: // Reference (RenoDRT)
             c.tone_map_type = 1;
             c.vignette_strength = 0.0f;
             break;
-        case 1: // ACES Filmic
+        case 1: // Neutwo (Smooth)
+            c.tone_map_type = 5;
+            c.vignette_strength = 0.0f;
+            break;
+        case 2: // Exp Rolloff
+            c.tone_map_type = 6;
+            c.vignette_strength = 0.0f;
+            break;
+        case 3: // ACES Filmic
             c.tone_map_type = 2;
-            c.hue_correction = 0.6f;
+            c.hue_correction = 0.80f;
             c.vignette_strength = 0.0f;
             break;
-        case 2: // DICE / Neutral
+        case 4: // DICE Neutral
             c.tone_map_type = 3;
-            c.hue_correction = 0.5f;
             c.vignette_strength = 0.0f;
             break;
-        case 3: // Vanilla+ (Native + No Vignette)
+        case 5: // Vanilla+ (No Vignette)
             c.tone_map_type = 0;
             c.vignette_strength = 0.0f;
             break;
-        case 4: // Off / Vanilla
+        case 6: // Off / Vanilla
             c.enabled = 0;
             c.tone_map_type = 0;
             c.vignette_strength = 1.0f;
@@ -1629,9 +1760,12 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const uint64_t comp_draws = g_comp_draw_count.load(std::memory_order_relaxed);
     const uint32_t pq_psos = g_pq_pso_count.load(std::memory_order_relaxed);
     const uint64_t pq_draws = g_pq_draw_count.load(std::memory_order_relaxed);
+    const uint32_t ui_psos = g_ui_pso_count.load(std::memory_order_relaxed);
+    const uint64_t ui_draws = g_ui_draw_count.load(std::memory_order_relaxed);
+    const bool ui_synced = g_hdr_applied.load(std::memory_order_relaxed) && pq_psos > 0u && ui_psos > 0u;
 
     // Status Banner
-    ImGui::Text("RenoDX HDR (larp-hdr.addon64)");
+    ImGui::Text("RenoDX HDR v1.1.0 (larp-hdr.addon64)");
     ImGui::Separator();
 
     if (sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
@@ -1659,11 +1793,21 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
 
     if (pq_draws > 0) {
         ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
-                           "PQ Shoulder Bypass (6c948c6e): ACTIVE (%u PSO, %llu binds)",
-                           pq_psos, static_cast<unsigned long long>(pq_draws));
+                           "PQ Output Hook (6c948c6e): ACTIVE (%u PSO, %llu binds)%s",
+                           pq_psos, static_cast<unsigned long long>(pq_draws),
+                           ui_synced ? " [True-Black CB1 Sync]" : "");
     } else if (pq_psos > 0) {
         ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.30f, 1.0f),
-                           "PQ Shoulder Bypass: Loaded (%u PSO)", pq_psos);
+                           "PQ Output Hook: Loaded (%u PSO)", pq_psos);
+    }
+
+    if (ui_draws > 0) {
+        ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
+                           "HDR UI Hook (886e627b): ACTIVE (%u PSO, %llu binds)",
+                           ui_psos, static_cast<unsigned long long>(ui_draws));
+    } else if (ui_psos > 0) {
+        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.30f, 1.0f),
+                           "HDR UI Hook: Loaded (%u PSO)", ui_psos);
     }
 
     ImGui::Spacing();
@@ -1679,32 +1823,37 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
         ImGui::Text("Presets:");
         if (ImGui::Button("Reference (RenoDRT)")) { apply_preset(g_cfg, 0); live_changed = save_ini = true; }
         ImGui::SameLine();
-        if (ImGui::Button("ACES Filmic")) { apply_preset(g_cfg, 1); live_changed = save_ini = true; }
+        if (ImGui::Button("Neutwo")) { apply_preset(g_cfg, 1); live_changed = save_ini = true; }
         ImGui::SameLine();
-        if (ImGui::Button("DICE Neutral")) { apply_preset(g_cfg, 2); live_changed = save_ini = true; }
+        if (ImGui::Button("Exp Rolloff")) { apply_preset(g_cfg, 2); live_changed = save_ini = true; }
         ImGui::SameLine();
-        if (ImGui::Button("Vanilla+ (No Vignette)")) { apply_preset(g_cfg, 3); live_changed = save_ini = true; }
+        if (ImGui::Button("ACES")) { apply_preset(g_cfg, 3); live_changed = save_ini = true; }
+        if (ImGui::Button("DICE")) { apply_preset(g_cfg, 4); live_changed = save_ini = true; }
         ImGui::SameLine();
-        if (ImGui::Button("Off (Vanilla)")) { apply_preset(g_cfg, 4); live_changed = save_ini = true; }
+        if (ImGui::Button("Vanilla+ (No Vignette)")) { apply_preset(g_cfg, 5); live_changed = save_ini = true; }
+        ImGui::SameLine();
+        if (ImGui::Button("Off (Vanilla)")) { apply_preset(g_cfg, 6); live_changed = save_ini = true; }
 
         ImGui::Spacing();
 
         bool master_on = (g_cfg.enabled != 0);
-        if (ImGui::Checkbox("Enable RenoDX Tone Mapping & Grading", &master_on)) {
+        if (ImGui::Checkbox("Enable RenoDX Tone Mapping & OKLab Grading", &master_on)) {
             g_cfg.enabled = master_on ? 1 : 0;
             live_changed = save_ini = true;
         }
 
         ImGui::Spacing();
-        if (ImGui::CollapsingHeader("Tone Mapping", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader("Tone Mapping & Brightness", ImGuiTreeNodeFlags_DefaultOpen)) {
             static const char *kTmNames[] = {
-                "Vanilla (Native)",
+                "Vanilla+ (Native)",
                 "RenoDRT (Recommended)",
                 "ACES Filmic",
-                "DICE / Neutral",
-                "Reinhard"
+                "DICE / Frostbite",
+                "Reinhard",
+                "Neutwo (Smooth Perceptual)",
+                "Exponential Rolloff"
             };
-            if (ImGui::Combo("Tone Mapper", &g_cfg.tone_map_type, kTmNames, 5)) {
+            if (ImGui::Combo("Tone Mapper", &g_cfg.tone_map_type, kTmNames, 7)) {
                 live_changed = save_ini = true;
             }
 
@@ -1727,6 +1876,51 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
             }
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
 
+            float ui_disp = (g_cfg.ui_nits > 0.5f) ? g_cfg.ui_nits : 203.0f;
+            const char *ui_fmt = (g_cfg.ui_nits > 0.5f) ? "%.0f nits" : "Game Default (drag to set)";
+            if (ImGui::SliderFloat("UI Brightness", &ui_disp, 50.0f, 500.0f, ui_fmt)) {
+                g_cfg.ui_nits = ui_disp;
+                live_changed = true;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            ImGui::SameLine();
+            if (ImGui::Button("Auto##ui")) {
+                g_cfg.ui_nits = 0.0f;
+                live_changed = save_ini = true;
+            }
+
+            float sh_pct = (g_cfg.shoulder_start > 0.05f) ? (g_cfg.shoulder_start * 100.0f) : 45.0f;
+            const char *sh_fmt = (g_cfg.shoulder_start > 0.05f) ? "%.0f%% of Peak" : "Curve Default (drag to set)";
+            if (ImGui::SliderFloat("Shoulder Start", &sh_pct, 15.0f, 80.0f, sh_fmt)) {
+                g_cfg.shoulder_start = sh_pct * 0.01f;
+                live_changed = true;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Applies to RenoDRT, ACES, DICE, Reinhard, and Exponential Rolloff (ignored by Vanilla+ and Neutwo).");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Auto##sh")) {
+                g_cfg.shoulder_start = 0.0f;
+                live_changed = save_ini = true;
+            }
+
+            float wc_ui = (g_cfg.white_clip > 0.5f) ? g_cfg.white_clip : 10.0f;
+            const char *wc_fmt = (g_cfg.white_clip > 0.5f) ? "%.1fx PW" : "Curve Default (drag to set)";
+            if (ImGui::SliderFloat("White Clip", &wc_ui, 4.0f, 50.0f, wc_fmt)) {
+                g_cfg.white_clip = wc_ui;
+                live_changed = true;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Scene luminance (in multiples of Paper White) mapped to Peak.\nApplies to RenoDRT, ACES, Reinhard, and Neutwo.");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Auto##wc")) {
+                g_cfg.white_clip = 0.0f;
+                live_changed = save_ini = true;
+            }
+
             float vig_pct = g_cfg.vignette_strength * 100.0f;
             if (ImGui::SliderFloat("HDR Vignette Strength", &vig_pct, 0.0f, 100.0f, "%.0f%%")) {
                 g_cfg.vignette_strength = vig_pct * 0.01f;
@@ -1745,7 +1939,7 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
         }
 
-        if (ImGui::CollapsingHeader("Color Grading", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader("Color Grading (OKLab / OKLCh)", ImGuiTreeNodeFlags_DefaultOpen)) {
             if (ImGui::SliderFloat("Exposure", &g_cfg.exposure, 0.0f, 2.0f, "%.2f")) live_changed = true;
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
 
@@ -1758,16 +1952,16 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
             if (ImGui::SliderFloat("Contrast", &g_cfg.contrast, 0.0f, 2.0f, "%.2f")) live_changed = true;
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
 
-            if (ImGui::SliderFloat("Saturation", &g_cfg.saturation, 0.0f, 2.0f, "%.2f")) live_changed = true;
+            if (ImGui::SliderFloat("Saturation (OKLab)", &g_cfg.saturation, 0.0f, 2.0f, "%.2f")) live_changed = true;
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
 
-            if (ImGui::SliderFloat("Highlight Saturation", &g_cfg.highlight_saturation, 0.0f, 2.0f, "%.2f")) live_changed = true;
+            if (ImGui::SliderFloat("Highlight Saturation (OKLab)", &g_cfg.highlight_saturation, 0.0f, 2.0f, "%.2f")) live_changed = true;
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
 
-            if (ImGui::SliderFloat("Blowout / Dechroma", &g_cfg.blowout, 0.0f, 1.0f, "%.2f")) live_changed = true;
+            if (ImGui::SliderFloat("Blowout / Dechroma (OKLab)", &g_cfg.blowout, 0.0f, 1.0f, "%.2f")) live_changed = true;
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
 
-            if (ImGui::SliderFloat("Hue Correction", &g_cfg.hue_correction, 0.0f, 1.0f, "%.2f")) live_changed = true;
+            if (ImGui::SliderFloat("Hue Correction (OKLCh)", &g_cfg.hue_correction, 0.0f, 1.0f, "%.2f")) live_changed = true;
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
 
             if (ImGui::SliderFloat("Black Floor / Flare Fix", &g_cfg.flare, 0.0f, 1.0f, "%.2f")) live_changed = true;
@@ -1785,8 +1979,10 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
                 g_cfg.highlight_saturation = 1.0f;
                 g_cfg.blowout = 0.0f;
                 g_cfg.flare = 0.0f;
-                g_cfg.hue_correction = 0.5f;
+                g_cfg.hue_correction = 0.75f;
                 g_cfg.color_grade_strength = 1.0f;
+                g_cfg.white_clip = 0.0f;
+                g_cfg.shoulder_start = 0.0f;
                 live_changed = save_ini = true;
             }
         }
@@ -1834,10 +2030,11 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         case DLL_PROCESS_ATTACH:
             if (!reshade::register_addon(hinst)) return FALSE;
             load_config();
-            log_info("Loaded larp-hdr RenoDX (mode=%d, tm_hook=%d, tm_type=%d)",
+            log_info("Loaded larp-hdr RenoDX v1.1.0 (mode=%d, tm_hook=%d, tm_type=%d)",
                      g_cfg.mode, g_cfg.enable_tonemapper_hook, g_cfg.tone_map_type);
             install_larp_hdr_hook();
             reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
+            reshade::register_event<reshade::addon_event::present>(on_present);
             reshade::register_event<reshade::addon_event::create_pipeline_layout>(on_create_pipeline_layout);
             reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
             reshade::register_event<reshade::addon_event::destroy_pipeline_layout>(on_destroy_pipeline_layout);
@@ -1849,11 +2046,11 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
             reshade::register_event<reshade::addon_event::push_constants>(on_push_constants);
             reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
-            reshade::register_overlay("Larp HDR", draw_renodx_overlay);
+            reshade::register_overlay("RenoDX", draw_renodx_overlay);
             reshade::register_overlay(nullptr, draw_renodx_overlay);
             break;
         case DLL_PROCESS_DETACH:
-            reshade::unregister_overlay("Larp HDR", draw_renodx_overlay);
+            reshade::unregister_overlay("RenoDX", draw_renodx_overlay);
             reshade::unregister_overlay(nullptr, draw_renodx_overlay);
             reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
             reshade::unregister_event<reshade::addon_event::push_constants>(on_push_constants);
@@ -1866,6 +2063,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             reshade::unregister_event<reshade::addon_event::destroy_pipeline_layout>(on_destroy_pipeline_layout);
             reshade::unregister_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
             reshade::unregister_event<reshade::addon_event::create_pipeline_layout>(on_create_pipeline_layout);
+            reshade::unregister_event<reshade::addon_event::present>(on_present);
             reshade::unregister_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
             remove_larp_hdr_hook();
             reshade::unregister_addon(hinst);

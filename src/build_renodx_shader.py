@@ -8,6 +8,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 ORIG_HLSL = os.path.join(BASE, "hdr_shaders", "7c649c422f6208e4.pixel.hlsl")
 ORIG_7C64_DXIL = sys.argv[sys.argv.index("--orig-dxil") + 1] if "--orig-dxil" in sys.argv else os.path.join(BASE, "..", "bin", "shader-replace", "7c649c422f6208e4.pixel.dxil")
 ORIG_6C94_DXIL = sys.argv[sys.argv.index("--orig-6c94") + 1] if "--orig-6c94" in sys.argv else os.path.join(BASE, "hdr_shaders", "6c948c6e56430fb7_t0.cso")
+ORIG_886E_DXIL = sys.argv[sys.argv.index("--orig-886e") + 1] if "--orig-886e" in sys.argv else os.path.join(BASE, "hdr_shaders", "886e627be0526323_t0.cso")
 OUT_HDR = os.path.join(BASE, "renodx_ps_dxil.h")
 
 
@@ -18,10 +19,7 @@ def find_dxc() -> str:
     path_dxc = shutil.which("dxc.exe") or shutil.which("dxc")
     if path_dxc:
         return path_dxc
-    kits = sorted(
-        glob.glob(r"C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe"),
-        reverse=True,
-    )
+    kits = sorted(glob.glob(r"C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe"), reverse=True)
     if kits:
         return kits[0]
     raise FileNotFoundError("Could not locate dxc.exe. Install the Windows 10/11 SDK or set the DXC environment variable.")
@@ -43,26 +41,30 @@ with open(ORIG_HLSL, "r", encoding="utf-8") as f:
 
 RENODX_CBUFFER_AND_FUNCS = r"""
 // ============================================================================
-// RenoDX Pre-UI Linear AP1 HDR Tonemapper & Color Grading (register b13, space50)
+// RenoDX v1.1.0 Pre-UI Linear AP1 HDR Tonemapper & OKLab Grading (b13, space50)
 // ============================================================================
 cbuffer RenoDXConfig : register(b13, space50)
 {
-    float rdx_tone_map_type;        // 0=Vanilla, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard
-    float rdx_peak_nits;            // Target display peak brightness (nits)
-    float rdx_game_nits;            // Game paper white brightness (nits, ref 203)
-    uint  rdx_heap_view_slot;       // Host larp heap_view_slot (e.g. 606783; auto-detected from DXIL)
-    float rdx_exposure;             // Linear exposure multiplier (1.0 = neutral)
-    float rdx_highlights;           // Highlight gain/power (1.0 = neutral)
-    float rdx_shadows;              // Shadow lift/depth (1.0 = neutral)
-    float rdx_contrast;             // Contrast around 18% mid-gray (1.0 = neutral)
-    float rdx_saturation;           // Global saturation (1.0 = neutral)
-    float rdx_highlight_saturation; // Highlight chroma boost/rolloff (1.0 = neutral)
-    float rdx_blowout;              // Highlight desaturation / blowout (0.0..1.0)
-    float rdx_flare;                // Smooth black-floor / flare fix (0.0..1.0)
-    float rdx_hue_correction;       // Hue preservation toward reference (0.0..1.0)
-    float rdx_color_grade_strength; // 3D LUT color grade strength (0.0..1.0)
-    float rdx_vignette_strength;    // HDR vignette strength (0.0=removed, 1.0=vanilla)
-    float rdx_flags;                // > 0.5 = active
+    float rdx_tone_map_type;        // [0] 0=Vanilla+, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard, 5=Neutwo, 6=ExpRolloff
+    float rdx_peak_nits;            // [1] Target display peak brightness (nits)
+    float rdx_game_nits;            // [2] Game paper white brightness (nits, ref 203)
+    uint  rdx_heap_view_slot;       // [3] Host larp heap_view_slot (e.g. 606783; auto-detected from DXIL)
+    float rdx_exposure;             // [4] Linear exposure multiplier (1.0 = neutral)
+    float rdx_highlights;           // [5] Highlight power above 0.18 (1.0 = neutral)
+    float rdx_shadows;              // [6] Shadow lift/depth below 0.18 (1.0 = neutral)
+    float rdx_contrast;             // [7] Contrast around 18% mid-gray (1.0 = neutral)
+    float rdx_saturation;           // [8] Perceptual OKLab saturation (1.0 = neutral)
+    float rdx_highlight_saturation; // [9] Perceptual OKLab highlight chroma (1.0 = neutral)
+    float rdx_blowout;              // [10] OKLab highlight desaturation / blowout (0.0..1.0)
+    float rdx_flare;                // [11] Smooth black-floor / flare fix (0.0..1.0)
+    float rdx_hue_correction;       // [12] OKLCh hue preservation (0.0=per-channel, 1.0=hue-locked)
+    float rdx_color_grade_strength; // [13] Anchored LUT1+LUT2 strength (0.0..1.0)
+    float rdx_vignette_strength;    // [14] HDR vignette strength (0.0=removed, 1.0=vanilla)
+    float rdx_flags;                // [15] > 0.5 = active
+    float rdx_ui_nits;              // [16] Independent UI brightness (nits; <= 0 = game default)
+    float rdx_white_clip;           // [17] White clip in paper-white multiples (<= 0 = auto)
+    float rdx_shoulder_start;       // [18] Shoulder start fraction of peak (<= 0 = curve default)
+    float rdx_ui_flags;             // [19] > 0.5 = 6c948c6e+886e627b cb1 black_pt/contrast_s bypass synced
 };
 
 static const float3 RDX_AP1_LUMA = float3(0.272228718f, 0.674081683f, 0.0536895208f);
@@ -85,7 +87,7 @@ float rdx_luma(float3 c)
     return dot(c, RDX_AP1_LUMA);
 }
 
-// Sanitize NaN -> 0 and +Inf -> 65504 so +Inf / +Inf never produces NaN black pixels (M3)
+// Sanitize NaN -> 0 and +Inf -> 65504 so +Inf / +Inf never produces NaN black pixels
 float3 rdx_sanitize(float3 c)
 {
     c.x = isnan(c.x) ? 0.0f : clamp(c.x, 0.0f, 65504.0f);
@@ -94,57 +96,162 @@ float3 rdx_sanitize(float3 c)
     return c;
 }
 
-// Luma- & hue-preserving saturation that never pushes channels negative (M4)
-float3 rdx_apply_saturation(float3 c, float y, float sat)
+float rdx_signed_cbrt(float x)
 {
-    if (sat <= 1.0f)
-    {
-        return max(lerp(float3(y, y, y), c, max(sat, 0.0f)), 0.0f);
-    }
-    float min_c = min(c.r, min(c.g, c.b));
-    float max_sat = (y > min_c + 1e-6f) ? (y / (y - min_c)) : sat;
-    float eff_sat = min(sat, max_sat);
-    return max(lerp(float3(y, y, y), c, eff_sat), 0.0f);
+    float ax = abs(x);
+    float r = (ax > 0.0f) ? pow(ax, 0.333333343f) : 0.0f;
+    return (x < 0.0f) ? -r : r;
 }
 
-// Combine per-channel and luminance-preserving curves without EVER exceeding peak on saturated primaries (C4)
-// and apply optional highlight blowout uniformly across all tone mappers (M2)
+// Exact ACEScg AP1 (D60) <-> OKLab (via Bradford D60->D65 + Ottosson OKLMS, row-normalized white=(1,1,1))
+float3 rdx_ap1_to_oklab(float3 c)
+{
+    float l = 0.631763151f * c.r + 0.348899492f * c.g + 0.019337357f * c.b;
+    float m = 0.270062909f * c.r + 0.630934422f * c.g + 0.099002669f * c.b;
+    float s = 0.098742879f * c.r + 0.185232579f * c.g + 0.716024542f * c.b;
+
+    float l_ = rdx_signed_cbrt(l);
+    float m_ = rdx_signed_cbrt(m);
+    float s_ = rdx_signed_cbrt(s);
+
+    return float3(
+        0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
+        1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
+        0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_
+    );
+}
+
+float3 rdx_oklab_to_ap1(float3 lab)
+{
+    float l_ = lab.x + 0.396337792f * lab.y + 0.215803758f * lab.z;
+    float m_ = lab.x - 0.105561342f * lab.y - 0.063854175f * lab.z;
+    float s_ = lab.x - 0.089484182f * lab.y - 1.291485538f * lab.z;
+
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+
+    return float3(
+         2.068575889f * l - 1.175202699f * m + 0.106626810f * s,
+        -0.876232537f * l + 2.149817663f * m - 0.273585126f * s,
+        -0.058587834f * l - 0.394083380f * m + 1.452671214f * s
+    );
+}
+
+// Constant-luminance AP1 gamut & peak clamp: eliminates negative channels and >peak overshoot cleanly
+float3 rdx_clamp_ap1_gamut(float3 c, float peak)
+{
+    c = float3(isnan(c.x) ? 0.0f : c.x, isnan(c.y) ? 0.0f : c.y, isnan(c.z) ? 0.0f : c.z);
+    float y = clamp(rdx_luma(c), 0.0f, peak);
+    float min_c = min(c.r, min(c.g, c.b));
+    if (min_c < 0.0f)
+    {
+        float t = (y > 1e-6f) ? saturate(y / (y - min_c)) : 0.0f;
+        c = lerp(float3(y, y, y), c, t);
+    }
+    float max_c = max(c.r, max(c.g, c.b));
+    if (max_c > peak && max_c > y + 1e-6f)
+    {
+        float t = saturate((peak - y) / (max_c - y));
+        c = lerp(float3(y, y, y), c, t);
+    }
+    return clamp(c, 0.0f, peak);
+}
+
+// Perceptual OKLab saturation scaling (constant perceptual hue, smooth gamut safety)
+float3 rdx_apply_oklab_saturation(float3 c, float sat)
+{
+    if (abs(sat - 1.0f) <= 0.001f) return c;
+    float y = max(rdx_luma(c), 0.0f);
+    if (y <= 1e-6f) return float3(0.0f, 0.0f, 0.0f);
+    float3 lab = rdx_ap1_to_oklab(c);
+    lab.yz *= max(sat, 0.0f);
+    float3 out_c = rdx_oklab_to_ap1(lab);
+    // Keep non-negative inside AP1 without twisting hue
+    float min_c = min(out_c.r, min(out_c.g, out_c.b));
+    if (min_c < 0.0f)
+    {
+        float yo = max(rdx_luma(out_c), 0.0f);
+        float t = (yo > min_c + 1e-6f) ? saturate(yo / (yo - min_c)) : 0.0f;
+        out_c = lerp(float3(yo, yo, yo), out_c, t);
+    }
+    return max(out_c, 0.0f);
+}
+
+// Perceptual OKLab / OKLCh tone-map finisher:
+// Preserves true scene OKLCh hue (stopping +23..34 deg sunset orange->yellow and cyan->purple shifts),
+// smoothly blends per-channel natural highlight rolloff with luminance-preserving chrominance,
+// applies constant-hue OKLab blowout, and enforces strict [0, peak] safety on every channel.
 float3 rdx_finish_tonemap(float3 by_chan, float3 by_luma, float y_tm, float peak, float blowout, float hue_corr)
 {
-    // Clamp by_luma along constant-luminance axis toward neutral y_tm so max(r,g,b) <= peak
-    float max_l = max(by_luma.r, max(by_luma.g, by_luma.b));
-    float3 by_luma_safe = by_luma;
-    if (max_l > peak && max_l > y_tm + 1e-6f)
-    {
-        float t = saturate((peak - y_tm) / (max_l - y_tm));
-        by_luma_safe = lerp(float3(y_tm, y_tm, y_tm), by_luma, t);
-    }
-    by_luma_safe = clamp(by_luma_safe, 0.0f, peak);
+    float3 by_luma_safe = rdx_clamp_ap1_gamut(by_luma, peak);
     by_chan = clamp(by_chan, 0.0f, peak);
 
-    // Blend between natural per-channel rolloff and luminance/hue-preserving rolloff (guaranteed <= peak)
-    float3 res = lerp(by_chan, by_luma_safe, saturate(hue_corr));
+    float3 lab_ch = rdx_ap1_to_oklab(by_chan);
+    float3 lab_lu = rdx_ap1_to_oklab(by_luma_safe);
+    // Take exact unshifted scene hue direction from unclamped non-negative by_luma
+    float3 lab_ref = rdx_ap1_to_oklab(max(by_luma, 0.0f));
 
-    // Optional highlight blowout (desaturate very bright highlights toward white)
+    float c_ch = length(lab_ch.yz);
+    float c_lu = length(lab_lu.yz);
+    float c_ref = length(lab_ref.yz);
+
+    float hc = saturate(hue_corr);
+    float L_out = lerp(lab_ch.x, lab_lu.x, hc);
+
+    float2 h_dir = float2(0.0f, 0.0f);
+    if (c_ref > 1e-5f && c_ch > 1e-5f)
+    {
+        float2 d_ch = lab_ch.yz / c_ch;
+        float2 d_ref = lab_ref.yz / c_ref;
+        float2 d_mix = lerp(d_ch, d_ref, hc);
+        float dn = length(d_mix);
+        h_dir = (dn > 1e-5f) ? (d_mix / dn) : d_ref;
+    }
+    else if (c_ref > 1e-5f)
+    {
+        h_dir = lab_ref.yz / c_ref;
+    }
+    else if (c_ch > 1e-5f)
+    {
+        h_dir = lab_ch.yz / c_ch;
+    }
+
+    // Blend chrominance between natural per-channel desaturation and luminance-preserving chroma
+    float C_out = lerp(c_ch, c_lu, hc * 0.75f);
+
+    // Optional constant-hue OKLab highlight blowout
     if (blowout > 0.001f && y_tm > 0.18f)
     {
-        float y_res = max(rdx_luma(res), 0.0f);
-        float t = saturate((y_res - 0.18f) / max(peak - 0.18f, 0.1f));
-        res = lerp(res, float3(y_res, y_res, y_res), saturate(blowout * t * t));
+        float t = saturate((y_tm - 0.18f) / max(peak - 0.18f, 0.1f));
+        C_out *= max(0.0f, 1.0f - saturate(blowout * t * t));
     }
-    return clamp(res, 0.0f, peak);
+
+    float3 res = rdx_oklab_to_ap1(float3(L_out, h_dir * C_out));
+    return rdx_clamp_ap1_gamut(res, peak);
 }
 
-// Smooth high-headroom RenoDRT rational highlight rolloff:
-// 1:1 linear through mid-gray (0.18), paper white (1.0), and bright diffuse highlights up to 65% of peak
-// (e.g. 520 nits on an 800-nit display), then C1-smooth rational shoulder reaching true peak cleanly.
-float rdx_renodrt_scalar(float x, float peak, float white_clip)
+// Effective curve parameters (0 = curve default)
+float rdx_eff_white_clip(float peak, float def_wc)
+{
+    float wc = (rdx_white_clip > 0.5f) ? rdx_white_clip : def_wc;
+    return max(wc, peak * 1.5f);
+}
+
+float rdx_eff_shoulder(float peak, float def_frac)
+{
+    float f = (rdx_shoulder_start > 0.05f) ? clamp(rdx_shoulder_start, 0.15f, 0.80f) : def_frac;
+    return min(peak * f, peak * 0.85f);
+}
+
+// 1. RenoDRT rational shoulder (v1.1: lowered default shoulder 0.65 -> 0.45*peak to eliminate dead-zone)
+float rdx_renodrt_scalar(float x, float peak)
 {
     x = max(x, 0.0f);
-    float shoulder = peak * 0.65f;
+    float shoulder = rdx_eff_shoulder(peak, 0.45f);
     if (x <= shoulder) return x;
     float d = max(peak - shoulder, 1e-4f);
-    float wc = max(white_clip, peak * 2.5f);
+    float wc = rdx_eff_white_clip(peak, max(10.0f, peak * 2.5f));
     float u = (x - shoulder) / d;
     float w = max((wc - shoulder) / d, 1.5f);
     float y = (u * (1.0f + u / (w * w))) / (1.0f + u);
@@ -154,18 +261,17 @@ float rdx_renodrt_scalar(float x, float peak, float white_clip)
 float3 rdx_tonemap_renodrt(float3 c, float peak, float blowout, float hue_corr)
 {
     float y = max(rdx_luma(c), 0.0f);
-    float y_tm = rdx_renodrt_scalar(y, peak, 10.0f);
+    float y_tm = rdx_renodrt_scalar(y, peak);
     float3 by_luma = (y > 1e-6f) ? (c * (y_tm / y)) : float3(0.0f, 0.0f, 0.0f);
     float3 by_chan = float3(
-        rdx_renodrt_scalar(c.r, peak, 10.0f),
-        rdx_renodrt_scalar(c.g, peak, 10.0f),
-        rdx_renodrt_scalar(c.b, peak, 10.0f)
+        rdx_renodrt_scalar(c.r, peak),
+        rdx_renodrt_scalar(c.g, peak),
+        rdx_renodrt_scalar(c.b, peak)
     );
     return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
 }
 
-// High-headroom ACES-inspired filmic curve: rich shadow toe (1.10), exact f(0.18)=0.18,
-// crisp midtone punch, and smooth shoulder scaling cleanly to true peak across 200-4000 nits.
+// 2. ACES Filmic: rich 1.10 shadow toe around 0.18, smooth 0.40*peak rational shoulder
 float rdx_aces_scalar(float x, float peak)
 {
     x = max(x, 0.0f);
@@ -175,10 +281,10 @@ float rdx_aces_scalar(float x, float peak)
         return 0.18f * pow(max(x / 0.18f, 0.0f), toe);
     }
     float xs = 0.18f + (x - 0.18f) * toe;
-    float sh = peak * 0.45f;
+    float sh = max(rdx_eff_shoulder(peak, 0.40f), min(0.18f, peak * 0.85f));
     if (xs <= sh) return xs;
     float d = max(peak - sh, 1e-4f);
-    float wc = max(12.0f, peak * 3.0f);
+    float wc = rdx_eff_white_clip(peak, max(12.0f, peak * 3.0f));
     float u = (xs - sh) / d;
     float w = max((wc - sh) / d, 1.5f);
     float y = (u * (1.0f + u / (w * w))) / (1.0f + u);
@@ -198,12 +304,11 @@ float3 rdx_tonemap_aces(float3 c, float peak, float blowout, float hue_corr)
     return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
 }
 
-// True Frostbite/RenoDX DICE HDR shoulder: 1:1 linear up to 50% of peak (400 nits on 800-nit display),
-// smooth C1 exponential rolloff to peak.
+// 3. DICE / Frostbite: 1:1 linear up to 50% of peak, C1 exponential rolloff to peak
 float rdx_dice_scalar(float x, float peak)
 {
     x = max(x, 0.0f);
-    float start = peak * 0.50f;
+    float start = rdx_eff_shoulder(peak, 0.50f);
     if (x <= start) return x;
     float d = max(peak - start, 1e-4f);
     return start + d * (1.0f - exp(-(x - start) / d));
@@ -222,15 +327,14 @@ float3 rdx_tonemap_dice(float3 c, float peak, float blowout, float hue_corr)
     return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
 }
 
-// Extended Reinhard: 1:1 linear through mid-gray (0.18) and diffuse white (0.35*peak),
-// soft classic Reinhard rolloff scaling cleanly to true peak across 200-4000 nits.
+// 4. Extended Reinhard (v1.1: fixed 1.0 cap bug so shoulder scales cleanly across 200-4000 nits)
 float rdx_reinhard_scalar(float x, float peak)
 {
     x = max(x, 0.0f);
-    float sh = min(peak * 0.35f, 1.0f);
+    float sh = rdx_eff_shoulder(peak, 0.35f);
     if (x <= sh) return x;
     float d = max(peak - sh, 1e-4f);
-    float wc = max(10.0f, peak * 2.5f);
+    float wc = rdx_eff_white_clip(peak, max(10.0f, peak * 2.5f));
     float u = (x - sh) / d;
     float w = max((wc - sh) / d, 1.5f);
     float y = (u * (1.0f + u / (w * w))) / (1.0f + u);
@@ -250,6 +354,54 @@ float3 rdx_tonemap_reinhard(float3 c, float peak, float blowout, float hue_corr)
     return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
 }
 
+// 5. Neutwo (RenoDX smooth C-infinity perceptual curve, unit slope f'(0)=1.0, exact f(wc)=peak)
+float rdx_neutwo_scalar(float x, float peak)
+{
+    x = max(x, 0.0f);
+    float p = max(peak, 1e-4f);
+    float wc = rdx_eff_white_clip(p, max(16.0f, p * 4.0f));
+    float r = p / wc;
+    float k = max(1.0f - r * r, 1e-4f);
+    float xp = x / p;
+    return min(x * rsqrt(1.0f + xp * xp * k), p);
+}
+
+float3 rdx_tonemap_neutwo(float3 c, float peak, float blowout, float hue_corr)
+{
+    float y = max(rdx_luma(c), 0.0f);
+    float y_tm = rdx_neutwo_scalar(y, peak);
+    float3 by_luma = (y > 1e-6f) ? (c * (y_tm / y)) : float3(0.0f, 0.0f, 0.0f);
+    float3 by_chan = float3(
+        rdx_neutwo_scalar(c.r, peak),
+        rdx_neutwo_scalar(c.g, peak),
+        rdx_neutwo_scalar(c.b, peak)
+    );
+    return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
+}
+
+// 6. Exponential Rolloff (RenoDX classic: exact 1:1 through paper white 1.0, C1 exp rolloff to peak)
+float rdx_exprolloff_scalar(float x, float peak)
+{
+    x = max(x, 0.0f);
+    float start = (rdx_shoulder_start > 0.05f) ? rdx_eff_shoulder(peak, 0.25f) : min(1.0f, peak * 0.50f);
+    if (x <= start) return x;
+    float d = max(peak - start, 1e-4f);
+    return start + d * (1.0f - exp(-(x - start) / d));
+}
+
+float3 rdx_tonemap_exprolloff(float3 c, float peak, float blowout, float hue_corr)
+{
+    float y = max(rdx_luma(c), 0.0f);
+    float y_tm = rdx_exprolloff_scalar(y, peak);
+    float3 by_luma = (y > 1e-6f) ? (c * (y_tm / y)) : float3(0.0f, 0.0f, 0.0f);
+    float3 by_chan = float3(
+        rdx_exprolloff_scalar(c.r, peak),
+        rdx_exprolloff_scalar(c.g, peak),
+        rdx_exprolloff_scalar(c.b, peak)
+    );
+    return rdx_finish_tonemap(by_chan, by_luma, y_tm, peak, blowout, hue_corr);
+}
+
 float3 rdx_apply_user_grading(float3 c, float peak)
 {
     c = rdx_sanitize(c);
@@ -265,19 +417,19 @@ float3 rdx_apply_user_grading(float3 c, float peak)
         {
             y_new = pow(max(y_new / 0.18f, 1e-6f), max(rdx_contrast, 0.05f)) * 0.18f;
         }
-        // 3. Highlights (strictly monotonic above 0.18 — fixes H2 solarization)
+        // 3. Highlights (strictly monotonic above 0.18)
         if (abs(rdx_highlights - 1.0f) > 0.001f && y_new > 0.18f)
         {
             y_new = pow(y_new / 0.18f, max(rdx_highlights, 0.05f)) * 0.18f;
         }
-        // 4. Shadows (log-symmetric power below 0.18 — fixes L1)
+        // 4. Shadows (log-symmetric power below 0.18)
         if (abs(rdx_shadows - 1.0f) > 0.001f && y_new < 0.18f)
         {
             float s = saturate(y_new / 0.18f);
             float exp_s = exp2(1.0f - clamp(rdx_shadows, 0.0f, 2.0f));
             y_new = pow(s, exp_s) * 0.18f;
         }
-        // 5. Flare / Black-floor fix (gentle smooth toe to true 0.0 — L1)
+        // 5. Flare / Black-floor fix (smooth toe to true 0.0000 OLED black)
         if (rdx_flare > 0.001f)
         {
             float k = rdx_flare * 0.005f;
@@ -286,24 +438,24 @@ float3 rdx_apply_user_grading(float3 c, float peak)
         c *= (y_new / y);
     }
 
-    // 6. Saturation & Highlight Saturation (luma- & hue-safe — fixes M4)
+    // 6. Perceptual OKLab Saturation & Highlight Saturation (constant hue, zero AP1 twist)
     float y2 = rdx_luma(c);
     if (abs(rdx_saturation - 1.0f) > 0.001f)
     {
-        c = rdx_apply_saturation(c, y2, rdx_saturation);
+        c = rdx_apply_oklab_saturation(c, rdx_saturation);
     }
     if (abs(rdx_highlight_saturation - 1.0f) > 0.001f && y2 > 0.18f)
     {
         float hw = smoothstep(0.18f, max(peak, 1.0f), y2);
         float hs = lerp(1.0f, rdx_highlight_saturation, hw);
-        c = rdx_apply_saturation(c, y2, hs);
+        c = rdx_apply_oklab_saturation(c, hs);
     }
     return rdx_sanitize(c);
 }
 """
 
 
-def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
+def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool, has_noise: bool) -> str:
     src = base_src
 
     # 1. Insert cbuffer + functions right after UserData cbuffer
@@ -319,7 +471,6 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         anchor_hv + "\n    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;",
         1,
     )
-    # Replace hardcoded 606783u in base constant views (B+1344, B+1280, B+1312) with dynamic rdx_hv_slot
     for old_slot, new_slot in [
         ("uint cb_slot = min((cb_hi ? 606783u : cb_word), 999999u);",
          "uint cb_slot = cb_hi ? rdx_hv_slot : min(cb_word, 999999u);"),
@@ -331,7 +482,7 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         assert old_slot in src, f"slot anchor not found: {old_slot}"
         src = src.replace(old_slot, new_slot, 1)
 
-    # 2b. Hoist rdx_is_hdr once right after _4018 is computed (L2) and optionally compute DM distorted UV (B+960)
+    # 2b. Hoist rdx_is_hdr once right after _4018 is computed and optionally compute DM distorted UV (B+960)
     anchor_hdr = "    uint _4018 = _4014 ? rdx_hv_slot : min(_4012, 999999u);"
     assert anchor_hdr in src, "anchor_hdr not found"
     hoist_code = anchor_hdr + "\n    bool rdx_is_hdr = (asuint(asfloat(heap_bab(_4018).Load4(min(_4016, 2147483584u))).w) != 0u);"
@@ -340,7 +491,6 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
     src = src.replace(anchor_hdr, hoist_code, 1)
 
     # 3. For DM variants (+960): use rdx_dm_uv for the distorted scene/depth/bloom/lens samples
-    # Verified line-for-line against v1_960.ll (original L210..L520 and L1014 use dist_uv; L697, L700, L739, L1122, L1295 keep raw TEXCOORD.xy)
     if has_dm:
         dm_replacements = [
             ("precise float _29 = TEXCOORD.y - _685.w;",
@@ -399,10 +549,7 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         )
         src = src.replace(nmb_anchor, nmb_code, 1)
 
-    # 4b. Fix BYTES_IN_HEAP (bit 31 -> heap_view_slot 606783, byte offset word << 4) on all 3 raw buffer views:
-    # larp-gpu only suppresses BYTES_IN_HEAP for its own shader-replace/7c649c42 (Plain); all other 11 translated
-    # PS_Composite* variants (NMB, DM, NMBDM, Noise*, MaskedLUTs*) receive bit-31 heap-view descriptors for
-    # CPU-fed raw buffers (A+128 exposure, A+192 frame index, B+96 3D LUT blend CB).
+    # 4b. Fix BYTES_IN_HEAP (bit 31 -> heap_view_slot, byte offset word << 4) on all 3 raw buffer views
     anchor_a128 = """    uint _1377 = _9.Load(((_515 + 128u) >> 5u) << 2u);
     uint _1378 = min(_1377, 999999u);
     float _1392 = asfloat(heap_bab(_1378).Load(_10.Load(min(_1377, 2097151u) << 2u)));   // byte 0 + the view's shift (0x50c)"""
@@ -437,7 +584,25 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         1,
     )
 
-    # 5. Control pre-tonemap vignette (L653-668, CB4(608)) with rdx_vignette_strength (H3)
+    # 4c. For Noise / MaskedLUTs variants (v4..v11): restore the title's pre-LUT luminance-scaled film grain (B+608, CB4(96))
+    # Verified bit-for-bit against v4_noise.ll (L1344-1418) and v8_mlut.ll (L1344-1418)
+    if has_noise:
+        anchor_noise = "    uint _2334;\n    uint _2335;\n    uint _2336;"
+        assert anchor_noise in src, "anchor_noise not found"
+        noise_code = """    {
+        float4 rdx_ncfg = CB4(96);
+        float2 rdx_nuv = frac(mad(rdx_ncfg.w, float2(1.6f * TEXCOORD.x, 0.9f * TEXCOORD.y), rdx_ncfg.xy));
+        rdx_nuv = min(rdx_nuv, asfloat(0x3F7FFFFFu));
+        float rdx_ns = heap_tex2d(min(_9.Load(((_499 + 608u) >> 5u) << 2u), 999999u)).Sample(_13, rdx_nuv).w;
+        float rdx_nd = rdx_mul_legacy(rdx_ns - 0.5f, _1412);
+        _1402 = max(0.5f * _1402, mad(rdx_ncfg.z, rdx_nd, _1402));
+        _1397 = max(0.5f * _1397, mad(rdx_ncfg.z, rdx_nd, _1397));
+        _1407 = max(0.5f * _1407, mad(rdx_ncfg.z, rdx_nd, _1407));
+    }
+""" + anchor_noise
+        src = src.replace(anchor_noise, noise_code, 1)
+
+    # 5. Control pre-tonemap vignette (CB4(608)) with rdx_vignette_strength
     anchor_vig1 = "        float _2324 = asfloat(_1336);"
     assert anchor_vig1 in src, "anchor_vig1 not found"
     src = src.replace(
@@ -447,7 +612,6 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
     )
 
     # 5b. For MaskedLUTs variants (v8..v11): restore all 6 regional/cutscene/interior masked 3D LUTs
-    # Verified bit-for-bit against v8_mlut.ll (L2134-3130) & v10_mlut_960.ll (L2217-3091)
     if has_mlut:
         ml_uv = "rdx_dm_uv" if has_dm else "float2(TEXCOORD.x, TEXCOORD.y)"
         anchor_mlut = """        uint _3207 = _10.Load(min(_3100, 2097151u) << 2u);
@@ -568,7 +732,6 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         }"""
         src = src.replace(anchor_mlut, replacement_mlut, 1)
     else:
-        # Non-MLUT variants (Plain, DM, NMB, NMBDM): decode BYTES_IN_HEAP (bit 31) and clamp offsets for B+96u
         b96_replacements = [
             ("        uint _3207 = _10.Load(min(_3100, 2097151u) << 2u);",
              "        uint _3207 = rdx_b96_hi ? (_3100 << 4u) : _10.Load(min(_3100, 2097151u) << 2u);"),
@@ -589,7 +752,7 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
             assert old in src, f"B+96 anchor not found: {old}"
             src = src.replace(old, new, 1)
 
-    # 6. Pre-tonemap RenoDX tone mapping & grading inside HDR LUT path (C3, C4, H1, H2, M1-M5, L1-L2)
+    # 6. Pre-tonemap RenoDX v1.1 tone mapping & OKLab grading inside HDR LUT path
     anchor2 = """        float4 _3404 = heap_tex3d(min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
         _3412 = asuint(_3404.x);
         _3413 = asuint(_3404.y);
@@ -602,107 +765,123 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         if (rdx_flags > 0.5f && rdx_is_hdr)
         {
             int rdx_tm = (int)round(rdx_tone_map_type);
-            bool rdx_vanilla_dirty =
-                (abs(rdx_exposure - 1.0f) > 0.001f) ||
-                (abs(rdx_highlights - 1.0f) > 0.001f) ||
-                (abs(rdx_shadows - 1.0f) > 0.001f) ||
-                (abs(rdx_contrast - 1.0f) > 0.001f) ||
-                (abs(rdx_saturation - 1.0f) > 0.001f) ||
-                (abs(rdx_highlight_saturation - 1.0f) > 0.001f) ||
-                (rdx_blowout > 0.001f) ||
-                (rdx_flare > 0.001f) ||
-                (abs(rdx_game_nits - 203.0f) > 0.5f);
+            const float rdx_units_per_nit = 1.0f;
 
-            if (rdx_tm != 0 || rdx_vanilla_dirty)
+            float rdx_eff_peak = max(rdx_peak_nits, 100.0f);
+            float rdx_eff_game = clamp(rdx_game_nits, 50.0f, rdx_eff_peak);
+            float rdx_pw_units = rdx_eff_game * rdx_units_per_nit;
+            float rdx_peak_ratio = max(rdx_eff_peak / rdx_eff_game, 1.0f);
+            float rdx_base_pw = 203.0f * rdx_units_per_nit;
+            float3 rdx_vanilla = rdx_sanitize(rdx_out) / max(rdx_base_pw, 1e-4f);
+
+            if (rdx_tm == 0)
             {
-                // PS_Composite HDR output is always direct linear AP1 nits (1.0 = 1.0 cd/m^2,
-                // verified by 6c948c6e PQ encode multiplying by 1e-4). Using exact 1.0 avoids any
-                // discontinuous scale jump if LUT2 darkens during fades or overlays.
-                const float rdx_units_per_nit = 1.0f;
-
-                // Clamp effective paper white <= target peak so GameNits > PeakNits cannot exceed PeakNits (M1)
-                float rdx_eff_peak = max(rdx_peak_nits, 100.0f);
-                float rdx_eff_game = clamp(rdx_game_nits, 50.0f, rdx_eff_peak);
-                float rdx_pw_units = rdx_eff_game * rdx_units_per_nit;
-                float rdx_peak_ratio = max(rdx_eff_peak / rdx_eff_game, 1.0f);
-                float rdx_base_pw = 203.0f * rdx_units_per_nit;
-                float3 rdx_vanilla = rdx_sanitize(rdx_out) / max(rdx_base_pw, 1e-4f);
-
-                if (rdx_tm == 0)
+                // Vanilla+ mode: preserves native LUT2 curve + OKLab grading + exact peak clamp
+                float3 rdx_norm = rdx_apply_user_grading(rdx_vanilla, rdx_peak_ratio);
+                if (rdx_blowout > 0.001f)
                 {
-                    // Vanilla mode with user grading overrides
-                    float3 rdx_norm = rdx_apply_user_grading(rdx_vanilla, rdx_peak_ratio);
-                    if (rdx_blowout > 0.001f)
-                    {
-                        float y_v = max(rdx_luma(rdx_norm), 0.0f);
-                        float tv = saturate((y_v - 0.18f) / max(rdx_peak_ratio - 0.18f, 0.1f));
-                        rdx_norm = lerp(rdx_norm, float3(y_v, y_v, y_v), saturate(rdx_blowout * tv * tv));
-                    }
-                    rdx_out = clamp(rdx_norm, 0.0f, rdx_peak_ratio) * rdx_pw_units;
+                    float y_v = max(rdx_luma(rdx_norm), 0.0f);
+                    float tv = saturate((y_v - 0.18f) / max(rdx_peak_ratio - 0.18f, 0.1f));
+                    float3 lab_v = rdx_ap1_to_oklab(rdx_norm);
+                    lab_v.yz *= max(0.0f, 1.0f - saturate(rdx_blowout * tv * tv));
+                    rdx_norm = rdx_oklab_to_ap1(lab_v);
                 }
+                rdx_out = rdx_clamp_ap1_gamut(rdx_norm, rdx_peak_ratio) * rdx_pw_units;
+            }
+            else
+            {
+                // v1.1 Full-Range LUT2-Anchored RenoDX HDR Upgrade:
+                // Shadows & midtones (<= LUT2 diffuse white) stay 100% faithful to the title's
+                // LUT1+LUT2 grading (preserving Focus Mode, Pause Menu, and timecycle intent),
+                // while compressed highlights above diffuse white smoothly un-compress using
+                // pre-LUT2 linear scene energy so daylight skies/clouds/bloom/speculars scale
+                // cleanly up to full rdx_peak_nits instead of stalling in LUT2's ~510-nit rolloff.
+                float3 rdx_ungraded = rdx_sanitize(float3(asfloat(_3087), asfloat(_3086), asfloat(_3088)));
+                float3 rdx_pre_lut2 = rdx_sanitize(float3(0.18f * exp2(_232), 0.18f * exp2(_233), 0.18f * exp2(_234)) - 0.00310505204834044f);
+
+                float rdx_y_ug = rdx_luma(rdx_ungraded);
+                float rdx_y_gr = rdx_luma(rdx_pre_lut2);
+                float rdx_y_van = rdx_luma(rdx_vanilla);
+
+                // Beyond LUT1's 14-stop ceiling (~16..48), smoothly restore ungraded specular peak energy
+                float rdx_y_lin = rdx_y_gr;
+                if (rdx_y_ug > 16.0f && rdx_y_ug > rdx_y_gr)
+                {
+                    rdx_y_lin = lerp(rdx_y_gr, rdx_y_ug, smoothstep(16.0f, 48.0f, rdx_y_ug));
+                }
+
+                // Probe LUT2's actual diffuse-white gain (at scene 1.0) and ceiling peak on this frame
+                float rdx_uv_w1 = mad(_3374, 0.59508669376373291015625f, _3376);
+                float rdx_lut_w1 = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(rdx_uv_w1, rdx_uv_w1, rdx_uv_w1), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+                float rdx_lut_peak = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(1.0f, 1.0f, 1.0f), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+                float rdx_w1_scale = clamp(rdx_lut_w1, 0.1f, 1.5f);
+
+                // Exposure-match pre-LUT2 linear luminance & ungraded reference to LUT2's diffuse-white gain
+                float rdx_y_lin_matched = rdx_y_lin * rdx_w1_scale;
+
+                // Begin highlight uncompression smoothly just above LUT2's diffuse white (~140-210 nits)
+                // reaching full pre-LUT2 linear restoration by 65% of LUT2's ceiling (~500 nits on 800-nit screen).
+                // Dimmed Pause Menu & Focus Mode LUTs (lut_peak <= 1.6 or y <= sh_lo) stay 100% untouched.
+                float rdx_sh_lo = max(rdx_w1_scale * 1.05f, 0.65f);
+                float rdx_sh_hi = max(rdx_lut_peak * 0.65f, rdx_sh_lo + 0.65f);
+                float rdx_max_uncomp = clamp(max(rdx_peak_ratio / max(rdx_lut_peak, 1.0f) * 2.0f, 6.0f), 6.0f, 24.0f);
+                float3 rdx_graded_hdr = rdx_vanilla;
+                if (rdx_lut_peak > 1.6f && rdx_y_van > rdx_sh_lo && rdx_y_lin_matched > rdx_y_van)
+                {
+                    float rdx_uncomp_w = smoothstep(rdx_sh_lo, rdx_sh_hi, rdx_y_van);
+                    float rdx_y_restored = lerp(rdx_y_van, rdx_y_lin_matched, rdx_uncomp_w);
+                    float rdx_ratio = min(rdx_y_restored / rdx_y_van, rdx_max_uncomp);
+                    float rdx_y_capped = rdx_y_van * rdx_ratio;
+                    rdx_graded_hdr = rdx_vanilla * rdx_ratio;
+
+                    // Restore wide-gamut AP1 highlight chroma lost to LUT2's ACES highlight desaturation
+                    // using capped luminance + constant-luminance AP1 gamut safety (zero luma blowup/hue twist)
+                    if (rdx_y_gr > 1e-5f)
+                    {
+                        float3 rdx_pre_scaled = rdx_pre_lut2 * (rdx_y_capped / rdx_y_gr);
+                        float3 lab_g = rdx_ap1_to_oklab(rdx_graded_hdr);
+                        float3 lab_p = rdx_ap1_to_oklab(rdx_pre_scaled);
+                        float cp = length(lab_p.yz);
+                        float cg = length(lab_g.yz);
+                        if (cp > cg && cg > 1e-5f)
+                        {
+                            float c_blend = lerp(cg, cp, rdx_uncomp_w * 0.50f);
+                            lab_g.yz = (lab_g.yz / cg) * c_blend;
+                            float3 out_g = rdx_oklab_to_ap1(lab_g);
+                            float min_g = min(out_g.r, min(out_g.g, out_g.b));
+                            if (min_g < 0.0f)
+                            {
+                                float yg = max(rdx_luma(out_g), 0.0f);
+                                float tg = (yg > min_g + 1e-6f) ? saturate(yg / (yg - min_g)) : 0.0f;
+                                out_g = lerp(float3(yg, yg, yg), out_g, tg);
+                            }
+                            rdx_graded_hdr = max(out_g, 0.0f);
+                        }
+                    }
+                }
+
+                // Anchor ColorGradeStrength to LUT2's diffuse-white scale so lowering it never shifts exposure
+                float3 rdx_ungraded_matched = rdx_ungraded * rdx_w1_scale;
+                float3 rdx_scene = lerp(rdx_ungraded_matched, rdx_graded_hdr, saturate(rdx_color_grade_strength));
+
+                // Apply RenoDX grading before tone mapping
+                rdx_scene = rdx_apply_user_grading(rdx_scene, rdx_peak_ratio);
+
+                float3 rdx_mapped;
+                if (rdx_tm == 1)
+                    rdx_mapped = rdx_tonemap_renodrt(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 2)
+                    rdx_mapped = rdx_tonemap_aces(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 3)
+                    rdx_mapped = rdx_tonemap_dice(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 4)
+                    rdx_mapped = rdx_tonemap_reinhard(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 5)
+                    rdx_mapped = rdx_tonemap_neutwo(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
                 else
-                {
-                    // LUT2-anchored RenoDX HDR Upgrade:
-                    // Preserve 100% of the game's LUT1+LUT2 chromaticity, dynamic LUT transitions,
-                    // menu grading, and ACES highlight desaturation (rdx_vanilla), while smoothly
-                    // un-compressing LUT2's highlight shoulder above y_van > 0.5 using pre-LUT2 linear
-                    // scene energy so RenoDRT/ACES/DICE/Reinhard can scale peaks cleanly up to true
-                    // rdx_peak_nits (200-4000 nits) with clean dynamic transitions.
-                    float3 rdx_ungraded = rdx_sanitize(float3(asfloat(_3087), asfloat(_3086), asfloat(_3088)));
-                    float3 rdx_pre_lut2 = rdx_sanitize(float3(0.18f * exp2(_232), 0.18f * exp2(_233), 0.18f * exp2(_234)) - 0.00310505204834044f);
+                    rdx_mapped = rdx_tonemap_exprolloff(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
 
-                    float rdx_y_ug = rdx_luma(rdx_ungraded);
-                    float rdx_y_gr = rdx_luma(rdx_pre_lut2);
-                    float rdx_y_van = rdx_luma(rdx_vanilla);
-
-                    // Beyond LUT1's 14-stop ceiling (~16..48), smoothly restore ungraded specular peak energy
-                    float rdx_y_lin = rdx_y_gr;
-                    if (rdx_y_ug > 16.0f && rdx_y_ug > rdx_y_gr)
-                    {
-                        rdx_y_lin = lerp(rdx_y_gr, rdx_y_ug, smoothstep(16.0f, 48.0f, rdx_y_ug));
-                    }
-
-                    // Probe LUT2's actual neutral diffuse-white scale (at scene 1.0) and ceiling peak
-                    // on the current frame (2 constant texel fetches = L1 cache hit across all pixels).
-                    float rdx_uv_w1 = mad(_3374, 0.59508669376373291015625f, _3376);
-                    float rdx_lut_w1 = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(rdx_uv_w1, rdx_uv_w1, rdx_uv_w1), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
-                    float rdx_lut_peak = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(1.0f, 1.0f, 1.0f), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
-
-                    // Exposure-match pre-LUT2 linear luminance to LUT2's exact 1.0 diffuse-white output
-                    // so we never apply a +1 EV blow-out on mid-bright surfaces or transition flashes.
-                    float rdx_y_lin_matched = rdx_y_lin * clamp(rdx_lut_w1, 0.1f, 1.5f);
-
-                    // Un-compress ONLY LUT2's upper highlight ceiling (> 65% of LUT2's own peak,
-                    // e.g. > ~500 nits on an 800-nit display) so normal sunlit surfaces, dynamic LUT2
-                    // transitions, and menu grading stay 100% intact while true speculars scale to peak.
-                    float rdx_sh_lo = max(rdx_lut_peak * 0.65f, 1.5f);
-                    float rdx_sh_hi = max(rdx_lut_peak * 0.95f, rdx_sh_lo + 0.15f);
-                    float rdx_max_uncomp = clamp(max(rdx_peak_ratio / max(rdx_lut_peak, 1.0f) * 1.5f, 4.0f), 4.0f, 16.0f);
-                    float3 rdx_graded_hdr = rdx_vanilla;
-                    if (rdx_lut_peak > 1.5f && rdx_y_van > rdx_sh_lo && rdx_y_lin_matched > rdx_y_van)
-                    {
-                        float rdx_uncomp_w = smoothstep(rdx_sh_lo, rdx_sh_hi, rdx_y_van);
-                        float rdx_y_restored = lerp(rdx_y_van, rdx_y_lin_matched, rdx_uncomp_w);
-                        rdx_graded_hdr = rdx_vanilla * min(rdx_y_restored / rdx_y_van, rdx_max_uncomp);
-                    }
-
-                    float3 rdx_scene = lerp(rdx_ungraded, rdx_graded_hdr, saturate(rdx_color_grade_strength));
-
-                    // Apply RenoDX grading before tone mapping
-                    rdx_scene = rdx_apply_user_grading(rdx_scene, rdx_peak_ratio);
-
-                    float3 rdx_mapped;
-                    if (rdx_tm == 1)
-                        rdx_mapped = rdx_tonemap_renodrt(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
-                    else if (rdx_tm == 2)
-                        rdx_mapped = rdx_tonemap_aces(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
-                    else if (rdx_tm == 3)
-                        rdx_mapped = rdx_tonemap_dice(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
-                    else
-                        rdx_mapped = rdx_tonemap_reinhard(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
-
-                    rdx_out = rdx_mapped * rdx_pw_units;
-                }
+                rdx_out = rdx_mapped * rdx_pw_units;
             }
         }
         _3412 = asuint(rdx_out.x);
@@ -710,8 +889,7 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         _3414 = asuint(rdx_out.z);"""
     src = src.replace(anchor2, replacement2, 1)
 
-    # 7. Short-circuit post-tonemap Reinhard HDR vignette when vignette_strength <= 0.001 (H3)
-    # and scale smoothly when 0.001 < vignette_strength < 1.0
+    # 7. Short-circuit post-tonemap Reinhard HDR vignette when vignette_strength <= 0.001
     anchor_vig2_if = "    if (asuint(_3449) == 0u)"
     assert anchor_vig2_if in src, "anchor_vig2_if not found"
     src = src.replace(
@@ -729,7 +907,10 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
 
 
 # Clean, bit-accurate HLSL implementation of the final display output shader (6c948c6e56430fb7)
-# with optional C2 Reinhard highlight-shoulder bypass when RenoDX tone mapping is active.
+# v1.1.0 upgrades:
+# - Bypass downstream Reinhard highlight shoulder for ALL active RenoDX modes (including Vanilla+)
+# - Neutralize cb1 black_pt (0.04 nits) & integer-truncated contrast_s when synced with 886e627b (rdx_ui_flags > 0.5),
+#   guaranteeing true 0.0000 OLED blacks and exact peak nits immune to in-game hdrIntensity / hdrBlackLevels.
 PQ_6C94_HLSL = r"""
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 ByteAddressBuffer _t252 : register(t252, space1);
@@ -754,6 +935,10 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_color_grade_strength;
     float rdx_vignette_strength;
     float rdx_flags;
+    float rdx_ui_nits;
+    float rdx_white_clip;
+    float rdx_shoulder_start;
+    float rdx_ui_flags;
 };
 
 struct PSInput
@@ -777,11 +962,11 @@ uint safe_raw_off(uint base_off, uint field_off)
 float sdr_srgb_encode(float x, float gamma, float off)
 {
     float a = off + 1.0f;
-    float thr = pow((off * gamma) / max(a * (gamma - 1.0f), 1e-6f), gamma);
+    float thr = safe_pow((off * gamma) / max(a * (gamma - 1.0f), 1e-6f), gamma);
     if (x < thr)
     {
-        float k1 = pow((gamma - 1.0f) / max(off, 1e-6f), gamma - 1.0f);
-        float k2 = pow(a / max(gamma, 1e-6f), gamma);
+        float k1 = safe_pow((gamma - 1.0f) / max(off, 1e-6f), gamma - 1.0f);
+        float k2 = safe_pow(a / max(gamma, 1e-6f), gamma);
         return x * k1 * k2;
     }
     return a * safe_pow(x, 1.0f / max(gamma, 1e-6f)) - off;
@@ -812,9 +997,6 @@ float4 main(PSInput input) : SV_Target0
     float knee_frac  = row80.w;
     float slope_s    = asfloat(cb1.Load4(min(cb1_base +  96u, 2147483584u))).x;
 
-    // Linear calibration transform
-    float3 c = max(mad(contrast_s, mad(gain, src.rgb, -black_pt), black_pt), 0.0f);
-
     // 3. Load display output CB at table A + 0 (raw view with t253 shift when bit 31 == 0)
     uint cb0_w = _t252.Load(min((tblA >> 5u) << 2u, 2147483584u));
     bool cb0_hi = (cb0_w >> 31u) != 0u;
@@ -826,9 +1008,28 @@ float4 main(PSInput input) : SV_Target0
     uint xfer_mode = cb0.Load(safe_raw_off(cb0_base, 88u));
     uint do_d65    = cb0.Load(safe_raw_off(cb0_base, 92u));
 
-    // 4. Bypass downstream Reinhard highlight shoulder (C2: 800 -> 760 nit cap) only in HDR modes (M2)
-    //    when RenoDX tone mapping is active. UI peaks (~200-300 nits) are well below the 0.9*M knee.
-    bool bypass_shoulder = (xfer_mode >= 2u) && (rdx_flags > 0.5f) && (rdx_tone_map_type > 0.5f);
+    // Linear calibration transform:
+    // Sanitize src.rgb to prevent NaN or FP16 +Inf (e.g. during gain->0 fades) from flashing 10,000 nits.
+    float3 src_rgb = float3(
+        isnan(src.r) ? 0.0f : min(src.r, 65504.0f),
+        isnan(src.g) ? 0.0f : min(src.g, 65504.0f),
+        isnan(src.b) ? 0.0f : min(src.b, 65504.0f)
+    );
+    // When both 6c948c6e and 886e627b are hooked in HDR mode (rdx_ui_flags > 0.5),
+    // bypass cb1 black_pt (0.04 nits) & integer-truncated contrast_s while preserving gain (fades).
+    float3 c;
+    if ((xfer_mode >= 2u) && (rdx_flags > 0.5f) && (rdx_ui_flags > 0.5f))
+    {
+        c = max(gain * src_rgb, 0.0f);
+    }
+    else
+    {
+        c = max(mad(contrast_s, mad(gain, src_rgb, -black_pt), black_pt), 0.0f);
+    }
+
+    // 4. Bypass downstream Reinhard highlight shoulder in HDR modes whenever RenoDX is active
+    //    (including Vanilla+ tm==0, eliminating the 600-nit double shoulder).
+    bool bypass_shoulder = (xfer_mode >= 2u) && (rdx_flags > 0.5f);
     if (!bypass_shoulder)
     {
         float knee = max_nits_m * knee_frac;
@@ -923,7 +1124,6 @@ float4 main(PSInput input) : SV_Target0
     }
     else if (xfer_mode == 1u)
     {
-        // sRGB
         float gamma = asfloat(cb0.Load(safe_raw_off(cb0_base, 80u)));
         float off   = asfloat(cb0.Load(safe_raw_off(cb0_base, 84u)));
         float3 s = saturate(out_rgb);
@@ -935,7 +1135,6 @@ float4 main(PSInput input) : SV_Target0
     }
     else if (xfer_mode == 0u)
     {
-        // Pure gamma
         float gamma = asfloat(cb0.Load(safe_raw_off(cb0_base, 80u)));
         float3 s = saturate(out_rgb);
         float inv_g = 1.0f / max(gamma, 1e-6f);
@@ -969,6 +1168,166 @@ float4 main(PSInput input) : SV_Target0
 }
 """
 
+# Clean, bit-accurate HLSL implementation of the HDR UI compositing shader (886e627be0526323)
+# Verified against 886e627be0526323_t0.ll (L88-498):
+# - Decodes SDR UI (piecewise sRGB or pure 2.2 gamma) -> Rec.709 -> ACEScg AP1 (D60)
+# - Supports independent UI Nits slider (rdx_ui_nits > 0.5)
+# - Syncs cb1 black_pt / contrast_s neutralization with 6c948c6e via rdx_ui_flags
+UI_886E_HLSL = r"""
+cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
+ByteAddressBuffer _t252 : register(t252, space1);
+SamplerState _s0 : register(s0, space0);
+
+cbuffer RenoDXConfig : register(b13, space50)
+{
+    float rdx_tone_map_type;
+    float rdx_peak_nits;
+    float rdx_game_nits;
+    uint  rdx_heap_view_slot;
+    float rdx_exposure;
+    float rdx_highlights;
+    float rdx_shadows;
+    float rdx_contrast;
+    float rdx_saturation;
+    float rdx_highlight_saturation;
+    float rdx_blowout;
+    float rdx_flare;
+    float rdx_hue_correction;
+    float rdx_color_grade_strength;
+    float rdx_vignette_strength;
+    float rdx_flags;
+    float rdx_ui_nits;
+    float rdx_white_clip;
+    float rdx_shoulder_start;
+    float rdx_ui_flags;
+};
+
+struct PSInput
+{
+    float4 pos : SV_Position;
+    float4 col : COLOR0;
+    float2 uv  : TEXCOORD0;
+};
+
+float safe_pow(float x, float e)
+{
+    return (x > 0.0f) ? pow(x, e) : 0.0f;
+}
+
+float srgb_to_linear(float x)
+{
+    if (x > 0.04045f)
+    {
+        return safe_pow((x + 0.055f) * 0.9478673339f, 2.4f);
+    }
+    return max(x, 0.0f) * 0.07739938051f;
+}
+
+float4 main(PSInput input) : SV_Target0
+{
+    uint tblA = ud[2].x;
+    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;
+
+    // 1. Sample UI texture at table A + 32
+    uint src_slot = min(_t252.Load(min(((tblA + 32u) >> 5u) << 2u, 2147483584u)), 999999u);
+    Texture2D<float4> src_tex = ResourceDescriptorHeap[src_slot];
+    float4 src = src_tex.SampleLevel(_s0, input.uv, 0.0f);
+
+    // 2. Load UI / dither CB at table A + 96
+    uint cb2_w = _t252.Load(min(((tblA + 96u) >> 5u) << 2u, 2147483584u));
+    bool cb2_hi = (cb2_w >> 31u) != 0u;
+    uint cb2_slot = cb2_hi ? rdx_hv_slot : min(cb2_w, 999999u);
+    uint cb2_base = cb2_hi ? (cb2_w << 4u) : 0u;
+    ByteAddressBuffer cb2 = ResourceDescriptorHeap[cb2_slot];
+
+    uint4 row48 = cb2.Load4(min(cb2_base + 48u, 2147483584u));
+    float alpha_gamma = asfloat(row48.x);
+    bool is_srgb = (row48.y != 0u);
+
+    // 3. Linearize SDR UI RGB
+    float3 lin;
+    if (is_srgb)
+    {
+        lin = float3(srgb_to_linear(src.r), srgb_to_linear(src.g), srgb_to_linear(src.b));
+    }
+    else
+    {
+        lin = float3(safe_pow(src.r, 2.2f), safe_pow(src.g, 2.2f), safe_pow(src.b, 2.2f));
+    }
+
+    // 4. Rec.709 (D65) -> ACEScg AP1 (D60), verified bit-exact against 886e627be0526323_t0.ll
+    float3 ap1 = float3(
+        0.613094199f * lin.r + 0.339519919f * lin.g + 0.047377747f * lin.b,
+        0.070195645f * lin.r + 0.916357032f * lin.g + 0.013453233f * lin.b,
+        0.020615599f * lin.r + 0.109569814f * lin.g + 0.869815656f * lin.b
+    );
+    float y = 0.2722287178f * ap1.r + 0.6740816832f * ap1.g + 0.05368952081f * ap1.b;
+
+    // 5. Load calibration CB at table A + 64
+    uint cb1_w = _t252.Load(min(((tblA + 64u) >> 5u) << 2u, 2147483584u));
+    bool cb1_hi = (cb1_w >> 31u) != 0u;
+    uint cb1_slot = cb1_hi ? rdx_hv_slot : min(cb1_w, 999999u);
+    uint cb1_base = cb1_hi ? (cb1_w << 4u) : 0u;
+    ByteAddressBuffer cb1 = ResourceDescriptorHeap[cb1_slot];
+
+    float pw_hi      = asfloat(cb1.Load4(min(cb1_base +  80u, 2147483584u))).x;
+    float4 row96     = asfloat(cb1.Load4(min(cb1_base +  96u, 2147483584u)));
+    float pw_lo      = row96.z;
+    float knee_y     = row96.w;
+    float black_pt   = asfloat(cb1.Load4(min(cb1_base + 112u, 2147483584u))).z;
+    float gain       = asfloat(cb1.Load4(min(cb1_base + 128u, 2147483584u))).w;
+    float contrast_s = asfloat(cb1.Load4(min(cb1_base + 144u, 2147483584u))).y;
+
+    float t = (knee_y >= 0.999999f) ? 0.0f : saturate((y - knee_y) / (1.0f - knee_y));
+    float ui_scale = pw_lo + (pw_hi - pw_lo) * (t * t * (3.0f - 2.0f * t));
+
+    // Independent UI Brightness override (when RenoDX is active and user sets UI Nits > 0)
+    if ((rdx_flags > 0.5f) && (rdx_ui_nits > 0.5f) && (ui_scale > 0.01f))
+    {
+        ui_scale = rdx_ui_nits;
+    }
+
+    float safe_gain = max(gain, 9.999999975e-07f);
+    float3 out_rgb;
+    if ((rdx_flags > 0.5f) && (rdx_ui_flags > 0.5f))
+    {
+        // Synced with 6c948c6e cb1 bypass: 6c948c6e applies gain * src, yielding exact ap1 * ui_scale nits.
+        // Guard small gain (fade-to-black) against FP16 RT +Inf overflow (which would flash 10,000 nits).
+        out_rgb = (gain <= 1e-5f) ? float3(0.0f, 0.0f, 0.0f) : clamp(ap1 * (ui_scale / safe_gain), 0.0f, 65000.0f);
+    }
+    else
+    {
+        // Exact vanilla pre-inversion of 6c948c6e's black_pt + contrast_s + gain
+        float safe_cs = max(contrast_s, 9.999999975e-07f);
+        float safe_y = max(y, 9.999999975e-07f);
+        float y_inv = (mad(ui_scale, y, -black_pt) / safe_cs + black_pt) / (safe_y * safe_gain);
+        out_rgb = min(ap1 * y_inv, 65000.0f);
+    }
+
+    float out_a = (alpha_gamma == 0.0f) ? 1.0f : safe_pow(src.a, alpha_gamma);
+
+    // 6. Optional blue-noise dither (cb2+32, cb2+80.w, table A + 0 Texture2DArray)
+    uint4 dither_cfg = cb2.Load4(min(cb2_base + 32u, 2147483584u));
+    if (dither_cfg.x != 0u)
+    {
+        uint frame_idx = cb2.Load4(min(cb2_base + 80u, 2147483584u)).w;
+        int2 px = int2(uint2(input.pos.xy) & 63u);
+        int slice = (dither_cfg.y != 0u) ? int(frame_idx & 31u) : 31;
+        uint bn_slot = min(_t252.Load(min((tblA >> 5u) << 2u, 2147483584u)), 999999u);
+        Texture2DArray<float4> bn_tex = ResourceDescriptorHeap[bn_slot];
+        float n = mad(bn_tex.Load(int4(px, slice, 0)).x, 2.0f, -1.0f);
+        if (dither_cfg.z != 0u)
+        {
+            float sgn = (n > 0.0f) ? 1.0f : ((n < 0.0f) ? -1.0f : 0.0f);
+            n = (1.0f - sqrt(max(1.0f - abs(n), 0.0f))) * sgn;
+        }
+        out_rgb = mad(asfloat(dither_cfg.w), n, out_rgb);
+    }
+
+    return float4(out_rgb, out_a);
+}
+"""
+
 
 def compile_hlsl(hlsl_text: str, name: str) -> bytes:
     out_hlsl = os.path.join(BASE, "hdr_shaders", f"{name}.pixel.hlsl")
@@ -987,118 +1346,129 @@ def compile_hlsl(hlsl_text: str, name: str) -> bytes:
     return data
 
 
+# All 12 exact PS_Composite* variants (bit0=DM, bit1=NMB, bit2=MLUT, bit3=Noise; MLUT variants also include Noise)
 variants = [
-    ("kRenoDxCompPlain",     "7c649c422f6208e4_renodx_plain",      False, False, False),
-    ("kRenoDxCompDM",        "7c649c422f6208e4_renodx_dm",         True,  False, False),
-    ("kRenoDxCompNMB",       "7c649c422f6208e4_renodx_nmb",        False, True,  False),
-    ("kRenoDxCompNMBDM",     "7c649c422f6208e4_renodx_nmbdm",      True,  True,  False),
-    ("kRenoDxCompMLUT",      "7c649c422f6208e4_renodx_mlut",       False, False, True),
-    ("kRenoDxCompMLUTDM",    "7c649c422f6208e4_renodx_mlut_dm",    True,  False, True),
-    ("kRenoDxCompMLUTNMB",   "7c649c422f6208e4_renodx_mlut_nmb",   False, True,  True),
-    ("kRenoDxCompMLUTNMBDM", "7c649c422f6208e4_renodx_mlut_nmbdm", True,  True,  True),
+    ("kRenoDxCompPlain",      "7c649c422f6208e4_renodx_plain",       False, False, False, False),
+    ("kRenoDxCompDM",         "7c649c422f6208e4_renodx_dm",          True,  False, False, False),
+    ("kRenoDxCompNMB",        "7c649c422f6208e4_renodx_nmb",         False, True,  False, False),
+    ("kRenoDxCompNMBDM",      "7c649c422f6208e4_renodx_nmbdm",       True,  True,  False, False),
+    ("kRenoDxCompNoise",      "7c649c422f6208e4_renodx_noise",       False, False, False, True),
+    ("kRenoDxCompNoiseDM",    "7c649c422f6208e4_renodx_noise_dm",    True,  False, False, True),
+    ("kRenoDxCompNoiseNMB",   "7c649c422f6208e4_renodx_noise_nmb",   False, True,  False, True),
+    ("kRenoDxCompNoiseNMBDM", "7c649c422f6208e4_renodx_noise_nmbdm", True,  True,  False, True),
+    ("kRenoDxCompMLUT",       "7c649c422f6208e4_renodx_mlut",        False, False, True,  True),
+    ("kRenoDxCompMLUTDM",     "7c649c422f6208e4_renodx_mlut_dm",     True,  False, True,  True),
+    ("kRenoDxCompMLUTNMB",    "7c649c422f6208e4_renodx_mlut_nmb",    False, True,  True,  True),
+    ("kRenoDxCompMLUTNMBDM",  "7c649c422f6208e4_renodx_mlut_nmbdm",  True,  True,  True,  True),
 ]
 
 compiled = {}
-for sym, fname, has_dm, has_nmb, has_mlut in variants:
-    hlsl = build_composite_variant(has_dm, has_nmb, has_mlut)
+for sym, fname, has_dm, has_nmb, has_mlut, has_noise in variants:
+    hlsl = build_composite_variant(has_dm, has_nmb, has_mlut, has_noise)
     compiled[sym] = compile_hlsl(hlsl, fname)
 
 compiled["kRenoDxPq6c94"] = compile_hlsl(PQ_6C94_HLSL, "6c948c6e56430fb7_renodx")
+compiled["kRenoDxUi886e"] = compile_hlsl(UI_886E_HLSL, "886e627be0526323_renodx")
 
-if os.path.isfile(ORIG_7C64_DXIL):
-    orig_7c64 = open(ORIG_7C64_DXIL, "rb").read()
-    len_7c64, h_7c64 = len_7c64, fnv1a64(orig_7c64)
-else:
-    len_7c64, h_7c64 = 22124, 0x2368ED899165494C
-
-if os.path.isfile(ORIG_6C94_DXIL):
-    orig_6c94 = open(ORIG_6C94_DXIL, "rb").read()
-    len_6c94, h_6c94 = len_6c94, fnv1a64(orig_6c94)
-else:
-    len_6c94, h_6c94 = 10853, 0x95E2AD4A4D9B03C1
-
-print(f"Reference 7c649c422f6208e4: {len_7c64} bytes, FNV1a64 = 0x{h_7c64:016X}")
-print(f"Reference 6c948c6e56430fb7: {len_6c94} bytes, FNV1a64 = 0x{h_6c94:016X}")
+orig_7c64 = open(ORIG_7C64_DXIL, "rb").read()
+orig_6c94 = open(ORIG_6C94_DXIL, "rb").read()
+orig_886e = open(ORIG_886E_DXIL, "rb").read()
+h_7c64 = fnv1a64(orig_7c64)
+h_6c94 = fnv1a64(orig_6c94)
+h_886e = fnv1a64(orig_886e)
+print(f"Original 7c649c422f6208e4.pixel.dxil: {len(orig_7c64)} bytes, FNV1a64 = 0x{h_7c64:016X}")
+print(f"Original 6c948c6e56430fb7_t0.cso:     {len(orig_6c94)} bytes, FNV1a64 = 0x{h_6c94:016X}")
+print(f"Original 886e627be0526323_t0.cso:     {len(orig_886e)} bytes, FNV1a64 = 0x{h_886e:016X}")
 
 with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("#pragma once\n#include <cstddef>\n#include <cstdint>\n\n")
-    f.write("// Shader match targets: shader-replace 7c649c422f6208e4, all 12 translated PS_Composite* variants,\n")
-    f.write("// and final PQ output shader 6c948c6e56430fb7 (plus universal ISG1/OSG1 signature fallbacks).\n")
-    f.write(f"static constexpr size_t   kOrig7c64Size = {len_7c64}u;\n")
+    f.write("// Shader match targets (v1.1.0): all 12 PS_Composite* variants (Plain/Noise/MLUT x DM/NMB),\n")
+    f.write("// final PQ output shader 6c948c6e56430fb7, and HDR UI compositing shader 886e627be0526323.\n")
+    f.write(f"static constexpr size_t   kOrig7c64Size = {len(orig_7c64)}u;\n")
     f.write(f"static constexpr uint64_t kOrig7c64Hash = 0x{h_7c64:016X}ULL;\n")
-    f.write(f"static constexpr size_t   kOrig6c94Size = {len_6c94}u;\n")
-    f.write(f"static constexpr uint64_t kOrig6c94Hash = 0x{h_6c94:016X}ULL;\n\n")
-    f.write("// Exact ISG1/OSG1 chunk hashes unique to PS_Composite* (0 false positives in 50,142 shaders)\n")
+    f.write(f"static constexpr size_t   kOrig6c94Size = {len(orig_6c94)}u;\n")
+    f.write(f"static constexpr uint64_t kOrig6c94Hash = 0x{h_6c94:016X}ULL;\n")
+    f.write(f"static constexpr size_t   kOrig886eSize = {len(orig_886e)}u;\n")
+    f.write(f"static constexpr uint64_t kOrig886eHash = 0x{h_886e:016X}ULL;\n\n")
+    f.write("// Exact ISG1/OSG1 chunk hashes unique to PS_Composite* (0 false positives across shader caches)\n")
     f.write("static constexpr uint64_t kCompIsg1Hash    = 0x4D236D99DDA01890ULL; // larp-shader translated\n")
     f.write("static constexpr uint64_t kCompOsg1Hash    = 0xF6A2D634682BDFF1ULL; // larp-shader translated\n")
-    f.write("static constexpr uint64_t kCompDxcIsg1Hash = 0x78CC02FE2276B079ULL; // dxc shader-replace (1.2.1 / 1.2.2 / 1.2.3+)\n")
+    f.write("static constexpr uint64_t kCompDxcIsg1Hash = 0x78CC02FE2276B079ULL; // dxc shader-replace\n")
     f.write("static constexpr uint64_t kCompDxcOsg1Hash = 0x55E011B9D35F6FBBULL; // dxc shader-replace\n")
-    f.write("// Exact ISG1/OSG1 chunk hashes unique to 6c948c6e56430fb7 in [8000..16000] bytes (0 false positives in 50,142 shaders)\n")
+    f.write("// Exact ISG1/OSG1 chunk hashes unique to 6c948c6e56430fb7 in [8000..16000] bytes\n")
     f.write("static constexpr uint64_t kPqIsg1Hash      = 0x1C448B4AD7EDC44BULL; // larp-shader translated\n")
     f.write("static constexpr uint64_t kPqOsg1Hash      = 0xF6A2D634682BDFF1ULL; // larp-shader translated\n")
     f.write("static constexpr uint64_t kPqDxcIsg1Hash   = 0x98EE15B3E36C9872ULL; // dxc shader-replace\n")
-    f.write("static constexpr uint64_t kPqDxcOsg1Hash   = 0x55E011B9D35F6FBBULL; // dxc shader-replace\n\n")
+    f.write("static constexpr uint64_t kPqDxcOsg1Hash   = 0x55E011B9D35F6FBBULL; // dxc shader-replace\n")
+    f.write("// Exact ISG1/OSG1 chunk hashes unique to 886e627be0526323 in [4000..12000] bytes (0 false positives in 26,109 shaders)\n")
+    f.write("static constexpr uint64_t kUiIsg1Hash      = 0x1DC6ABE1909A90B1ULL; // larp-shader translated\n")
+    f.write("static constexpr uint64_t kUiOsg1Hash      = 0xF6A2D634682BDFF1ULL; // larp-shader translated\n\n")
     f.write("struct KnownPqShader {\n")
     f.write("    uint32_t size;\n")
     f.write("    uint64_t hash;\n")
     f.write("};\n\n")
     f.write("static constexpr KnownPqShader kKnownPqShaders[] = {\n")
-    f.write(f"    {{ {len_6c94:5d}u, 0x{h_6c94:016X}ULL }}, // larp-dilih 6c948c6e56430fb7\n")
+    f.write(f"    {{ {len(orig_6c94):5d}u, 0x{h_6c94:016X}ULL }}, // larp-dilih 6c948c6e56430fb7\n")
     f.write("    { 11027u, 0x0017EF1B31D6A59AULL }, // standard larp / cnf 6c948c6e56430fb7\n")
     f.write("};\n\n")
-    f.write("// Variant flags: bit 0 = DM (+960 distortion UV), bit 1 = NMB (+320 foreground layer), bit 2 = MaskedLUTs (6 extra 3D LUTs)\n")
+    f.write("static constexpr KnownPqShader kKnownUiShaders[] = {\n")
+    f.write(f"    {{ {len(orig_886e):5d}u, 0x{h_886e:016X}ULL }}, // larp-dilih 1.2.2 886e627be0526323\n")
+    f.write("    {  7278u, 0x768F2663D03D87A6ULL }, // larp-dilih 1.2.3 886e627be0526323\n")
+    f.write("};\n\n")
+    f.write("// Variant flags: bit 0 = DM (+960), bit 1 = NMB (+320), bit 2 = MaskedLUTs (6 extra 3D LUTs), bit 3 = Noise (+608)\n")
     f.write("struct KnownCompositeShader {\n")
     f.write("    uint32_t size;\n")
     f.write("    uint64_t hash;\n")
     f.write("    uint8_t  variant_flags;\n")
     f.write("};\n\n")
     f.write("static constexpr KnownCompositeShader kKnownCompositeShaders[] = {\n")
-    f.write(f"    {{ {len_7c64:5d}u, 0x{h_7c64:016X}ULL, 0u }}, // shader-replace 7c649c422f6208e4\n")
+    f.write(f"    {{ {len(orig_7c64):5d}u, 0x{h_7c64:016X}ULL,  0u }}, // shader-replace 7c649c422f6208e4\n")
     f.write("    // larp-dilih translated PS_Composite* (12 variants)\n")
-    f.write("    { 25860u, 0x7E1966883138E414ULL, 0u }, // Plain\n")
-    f.write("    { 25864u, 0x6260A027514EBE50ULL, 1u }, // DM\n")
-    f.write("    { 25972u, 0x25B6AAA72A87FDA1ULL, 2u }, // NMB\n")
-    f.write("    { 26368u, 0xF6D99CE629D52F2FULL, 3u }, // NMBDM\n")
-    f.write("    { 30944u, 0x33720C50ED30EE7BULL, 0u }, // Noise\n")
-    f.write("    { 31056u, 0x9DA9B2F467AEA648ULL, 2u }, // Noise + NMB\n")
-    f.write("    { 31296u, 0xE63C6BAE1645FB72ULL, 1u }, // Noise + DM\n")
-    f.write("    { 31496u, 0xCE001F4BBC4934EFULL, 3u }, // Noise + NMBDM\n")
-    f.write("    { 37080u, 0x112616BB154389AEULL, 4u }, // MaskedLUTs\n")
-    f.write("    { 37180u, 0x8C527B3970A08FFAULL, 6u }, // MaskedLUTs + NMB\n")
-    f.write("    { 37428u, 0xD683689B553102E0ULL, 5u }, // MaskedLUTs + DM\n")
-    f.write("    { 37636u, 0xBB99934D65555842ULL, 7u }, // MaskedLUTs + NMBDM\n")
+    f.write("    { 25860u, 0x7E1966883138E414ULL,  0u }, // Plain\n")
+    f.write("    { 25864u, 0x6260A027514EBE50ULL,  1u }, // DM\n")
+    f.write("    { 25972u, 0x25B6AAA72A87FDA1ULL,  2u }, // NMB\n")
+    f.write("    { 26368u, 0xF6D99CE629D52F2FULL,  3u }, // NMBDM\n")
+    f.write("    { 30944u, 0x33720C50ED30EE7BULL,  8u }, // Noise\n")
+    f.write("    { 31056u, 0x9DA9B2F467AEA648ULL, 10u }, // Noise + NMB\n")
+    f.write("    { 31296u, 0xE63C6BAE1645FB72ULL,  9u }, // Noise + DM\n")
+    f.write("    { 31496u, 0xCE001F4BBC4934EFULL, 11u }, // Noise + NMBDM\n")
+    f.write("    { 37080u, 0x112616BB154389AEULL, 12u }, // MaskedLUTs (+Noise)\n")
+    f.write("    { 37180u, 0x8C527B3970A08FFAULL, 14u }, // MaskedLUTs + NMB (+Noise)\n")
+    f.write("    { 37428u, 0xD683689B553102E0ULL, 13u }, // MaskedLUTs + DM (+Noise)\n")
+    f.write("    { 37636u, 0xBB99934D65555842ULL, 15u }, // MaskedLUTs + NMBDM (+Noise)\n")
     f.write("    // standard larp / cnf translated PS_Composite* (12 variants)\n")
-    f.write("    { 26728u, 0x29FA5E9E0054A720ULL, 0u }, // Plain\n")
-    f.write("    { 26728u, 0x289D405B17C98D28ULL, 1u }, // DM\n")
-    f.write("    { 26836u, 0x7802C4F83A3D5C42ULL, 2u }, // NMB\n")
-    f.write("    { 27236u, 0xB677D4C47286810EULL, 3u }, // NMBDM\n")
-    f.write("    { 31800u, 0xBA44323389EE205AULL, 0u }, // Noise\n")
-    f.write("    { 31904u, 0xFFA10554C3FA0B7DULL, 2u }, // Noise + NMB\n")
-    f.write("    { 32148u, 0xAD0CE513E672FB8DULL, 1u }, // Noise + DM\n")
-    f.write("    { 32348u, 0xE90561160592ACDCULL, 3u }, // Noise + NMBDM\n")
-    f.write("    { 37932u, 0x21473DEE06B633F4ULL, 4u }, // MaskedLUTs\n")
-    f.write("    { 38024u, 0x8D977899D22427B3ULL, 6u }, // MaskedLUTs + NMB\n")
-    f.write("    { 38284u, 0xFAE62A559F8B07E3ULL, 5u }, // MaskedLUTs + DM\n")
-    f.write("    { 38488u, 0xD624B8F96A58E312ULL, 7u }, // MaskedLUTs + NMBDM\n")
-    f.write("    // larp-dilih 1.2.2 translated PS_Composite* with LARP_NO_VIGNETTE=1 (12 variants)\n")
-    f.write("    { 24204u, 0xDCC3090284705959ULL, 0u }, // Plain\n")
-    f.write("    { 24208u, 0xFC29E82821869DA6ULL, 1u }, // DM\n")
-    f.write("    { 24320u, 0xD772744429213460ULL, 2u }, // NMB\n")
-    f.write("    { 24712u, 0xC2865C9574016AD8ULL, 3u }, // NMBDM\n")
-    f.write("    { 29284u, 0xA06A235BC0462225ULL, 0u }, // Noise\n")
-    f.write("    { 29408u, 0x4FA53F4A8E8E7556ULL, 2u }, // Noise + NMB\n")
-    f.write("    { 29640u, 0xB9C749D9D9F9FD6DULL, 1u }, // Noise + DM\n")
-    f.write("    { 29836u, 0x6CCFD78DB5E000B7ULL, 3u }, // Noise + NMBDM\n")
-    f.write("    { 35428u, 0xC4B8D048017DB54CULL, 4u }, // MaskedLUTs\n")
-    f.write("    { 35532u, 0x76B3E956C91127C1ULL, 6u }, // MaskedLUTs + NMB\n")
-    f.write("    { 35780u, 0xC8FE9F9A80DC001DULL, 5u }, // MaskedLUTs + DM\n")
-    f.write("    { 35984u, 0x4FD43432D6A6DF75ULL, 7u }, // MaskedLUTs + NMBDM\n")
+    f.write("    { 26728u, 0x29FA5E9E0054A720ULL,  0u }, // Plain\n")
+    f.write("    { 26728u, 0x289D405B17C98D28ULL,  1u }, // DM\n")
+    f.write("    { 26836u, 0x7802C4F83A3D5C42ULL,  2u }, // NMB\n")
+    f.write("    { 27236u, 0xB677D4C47286810EULL,  3u }, // NMBDM\n")
+    f.write("    { 31800u, 0xBA44323389EE205AULL,  8u }, // Noise\n")
+    f.write("    { 31904u, 0xFFA10554C3FA0B7DULL, 10u }, // Noise + NMB\n")
+    f.write("    { 32148u, 0xAD0CE513E672FB8DULL,  9u }, // Noise + DM\n")
+    f.write("    { 32348u, 0xE90561160592ACDCULL, 11u }, // Noise + NMBDM\n")
+    f.write("    { 37932u, 0x21473DEE06B633F4ULL, 12u }, // MaskedLUTs (+Noise)\n")
+    f.write("    { 38024u, 0x8D977899D22427B3ULL, 14u }, // MaskedLUTs + NMB (+Noise)\n")
+    f.write("    { 38284u, 0xFAE62A559F8B07E3ULL, 13u }, // MaskedLUTs + DM (+Noise)\n")
+    f.write("    { 38488u, 0xD624B8F96A58E312ULL, 15u }, // MaskedLUTs + NMBDM (+Noise)\n")
+    f.write("    // larp-dilih 1.2.2+ translated PS_Composite* with LARP_NO_VIGNETTE=1 (12 variants)\n")
+    f.write("    { 24204u, 0xDCC3090284705959ULL,  0u }, // Plain\n")
+    f.write("    { 24208u, 0xFC29E82821869DA6ULL,  1u }, // DM\n")
+    f.write("    { 24320u, 0xD772744429213460ULL,  2u }, // NMB\n")
+    f.write("    { 24712u, 0xC2865C9574016AD8ULL,  3u }, // NMBDM\n")
+    f.write("    { 29284u, 0xA06A235BC0462225ULL,  8u }, // Noise\n")
+    f.write("    { 29408u, 0x4FA53F4A8E8E7556ULL, 10u }, // Noise + NMB\n")
+    f.write("    { 29640u, 0xB9C749D9D9F9FD6DULL,  9u }, // Noise + DM\n")
+    f.write("    { 29836u, 0x6CCFD78DB5E000B7ULL, 11u }, // Noise + NMBDM\n")
+    f.write("    { 35428u, 0xC4B8D048017DB54CULL, 12u }, // MaskedLUTs (+Noise)\n")
+    f.write("    { 35532u, 0x76B3E956C91127C1ULL, 14u }, // MaskedLUTs + NMB (+Noise)\n")
+    f.write("    { 35780u, 0xC8FE9F9A80DC001DULL, 13u }, // MaskedLUTs + DM (+Noise)\n")
+    f.write("    { 35984u, 0x4FD43432D6A6DF75ULL, 15u }, // MaskedLUTs + NMBDM (+Noise)\n")
     f.write("};\n\n")
 
     all_syms = [
         "kRenoDxCompPlain", "kRenoDxCompDM", "kRenoDxCompNMB", "kRenoDxCompNMBDM",
+        "kRenoDxCompNoise", "kRenoDxCompNoiseDM", "kRenoDxCompNoiseNMB", "kRenoDxCompNoiseNMBDM",
         "kRenoDxCompMLUT", "kRenoDxCompMLUTDM", "kRenoDxCompMLUTNMB", "kRenoDxCompMLUTNMBDM",
-        "kRenoDxPq6c94",
+        "kRenoDxPq6c94", "kRenoDxUi886e",
     ]
     for sym in all_syms:
         blob = compiled[sym]

@@ -22,6 +22,10 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_color_grade_strength;
     float rdx_vignette_strength;
     float rdx_flags;
+    float rdx_ui_nits;
+    float rdx_white_clip;
+    float rdx_shoulder_start;
+    float rdx_ui_flags;
 };
 
 struct PSInput
@@ -45,11 +49,11 @@ uint safe_raw_off(uint base_off, uint field_off)
 float sdr_srgb_encode(float x, float gamma, float off)
 {
     float a = off + 1.0f;
-    float thr = pow((off * gamma) / max(a * (gamma - 1.0f), 1e-6f), gamma);
+    float thr = safe_pow((off * gamma) / max(a * (gamma - 1.0f), 1e-6f), gamma);
     if (x < thr)
     {
-        float k1 = pow((gamma - 1.0f) / max(off, 1e-6f), gamma - 1.0f);
-        float k2 = pow(a / max(gamma, 1e-6f), gamma);
+        float k1 = safe_pow((gamma - 1.0f) / max(off, 1e-6f), gamma - 1.0f);
+        float k2 = safe_pow(a / max(gamma, 1e-6f), gamma);
         return x * k1 * k2;
     }
     return a * safe_pow(x, 1.0f / max(gamma, 1e-6f)) - off;
@@ -80,9 +84,6 @@ float4 main(PSInput input) : SV_Target0
     float knee_frac  = row80.w;
     float slope_s    = asfloat(cb1.Load4(min(cb1_base +  96u, 2147483584u))).x;
 
-    // Linear calibration transform
-    float3 c = max(mad(contrast_s, mad(gain, src.rgb, -black_pt), black_pt), 0.0f);
-
     // 3. Load display output CB at table A + 0 (raw view with t253 shift when bit 31 == 0)
     uint cb0_w = _t252.Load(min((tblA >> 5u) << 2u, 2147483584u));
     bool cb0_hi = (cb0_w >> 31u) != 0u;
@@ -94,9 +95,28 @@ float4 main(PSInput input) : SV_Target0
     uint xfer_mode = cb0.Load(safe_raw_off(cb0_base, 88u));
     uint do_d65    = cb0.Load(safe_raw_off(cb0_base, 92u));
 
-    // 4. Bypass downstream Reinhard highlight shoulder (C2: 800 -> 760 nit cap) only in HDR modes (M2)
-    //    when RenoDX tone mapping is active. UI peaks (~200-300 nits) are well below the 0.9*M knee.
-    bool bypass_shoulder = (xfer_mode >= 2u) && (rdx_flags > 0.5f) && (rdx_tone_map_type > 0.5f);
+    // Linear calibration transform:
+    // Sanitize src.rgb to prevent NaN or FP16 +Inf (e.g. during gain->0 fades) from flashing 10,000 nits.
+    float3 src_rgb = float3(
+        isnan(src.r) ? 0.0f : min(src.r, 65504.0f),
+        isnan(src.g) ? 0.0f : min(src.g, 65504.0f),
+        isnan(src.b) ? 0.0f : min(src.b, 65504.0f)
+    );
+    // When both 6c948c6e and 886e627b are hooked in HDR mode (rdx_ui_flags > 0.5),
+    // bypass cb1 black_pt (0.04 nits) & integer-truncated contrast_s while preserving gain (fades).
+    float3 c;
+    if ((xfer_mode >= 2u) && (rdx_flags > 0.5f) && (rdx_ui_flags > 0.5f))
+    {
+        c = max(gain * src_rgb, 0.0f);
+    }
+    else
+    {
+        c = max(mad(contrast_s, mad(gain, src_rgb, -black_pt), black_pt), 0.0f);
+    }
+
+    // 4. Bypass downstream Reinhard highlight shoulder in HDR modes whenever RenoDX is active
+    //    (including Vanilla+ tm==0, eliminating the 600-nit double shoulder).
+    bool bypass_shoulder = (xfer_mode >= 2u) && (rdx_flags > 0.5f);
     if (!bypass_shoulder)
     {
         float knee = max_nits_m * knee_frac;
@@ -191,7 +211,6 @@ float4 main(PSInput input) : SV_Target0
     }
     else if (xfer_mode == 1u)
     {
-        // sRGB
         float gamma = asfloat(cb0.Load(safe_raw_off(cb0_base, 80u)));
         float off   = asfloat(cb0.Load(safe_raw_off(cb0_base, 84u)));
         float3 s = saturate(out_rgb);
@@ -203,7 +222,6 @@ float4 main(PSInput input) : SV_Target0
     }
     else if (xfer_mode == 0u)
     {
-        // Pure gamma
         float gamma = asfloat(cb0.Load(safe_raw_off(cb0_base, 80u)));
         float3 s = saturate(out_rgb);
         float inv_g = 1.0f / max(gamma, 1e-6f);
