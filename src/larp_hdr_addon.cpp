@@ -1,0 +1,1533 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// larp-hdr.addon64 - HDR & RenoDX-style Tone Mapping Add-on for larp (ReShade 6.8+)
+// - Unlocks native HDR10 / scRGB presentation on larp-based builds and forks
+//   via Xbox GDK HDR GUID discovery + DXGI SetColorSpace1 (steps aside if LARP_HDR=1 is active).
+// - Injects a true pre-UI linear AP1 tone mapper + grading + HDR vignette fix into
+//   all 12 PS_Composite* variants (Plain, DM, NMB, NMBDM, Noise, MaskedLUTs) via b13/space50.
+// - Hooks the final PQ display output shader (6c948c6e56430fb7) to bypass its downstream
+//   Reinhard highlight shoulder (eliminating double-tonemapping & the ~761-nit ceiling).
+// - Provides a native "Larp HDR" tab inside the ReShade overlay with tone mapper selection,
+//   peak/paper-white calibration, grading sliders, presets, and live HDR diagnostics.
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <dxgi1_6.h>
+#include <d3d12.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#define ImTextureID ImU64
+#include <imgui.h>
+#include <reshade.hpp>
+
+#include "renodx_ps_dxil.h"
+
+extern "C" __declspec(dllexport) const char *NAME = "RenoDX - larp HDR";
+extern "C" __declspec(dllexport) const char *DESCRIPTION =
+    "Native HDR10/scRGB unlock + pre-UI linear AP1 RenoDX tone mapper (all 12 composite variants), PQ shoulder bypass, HDR vignette fix, color grading, and ReShade RenoDX menu.";
+
+namespace {
+
+struct XDisplayHdrModeInfo {
+    float minToneMapLuminance;
+    float maxToneMapLuminance;
+    float maxFullFrameToneMapLuminance;
+};
+
+struct LarpObject {
+    void **vtable;
+    const char *area_ptr;
+    size_t area_len;
+};
+
+using TryEnableHdrFn = uint32_t(__stdcall *)(const void *self, uint32_t preference, XDisplayHdrModeInfo *info);
+
+// Constant Xbox GDK GUIDs queried by the title at startup
+static constexpr uint8_t kHdrProviderGuid[16] = {
+    0x74, 0xfe, 0xf0, 0x03, 0xd9, 0xfd, 0x5c, 0x4e,
+    0xb6, 0x30, 0xf9, 0x33, 0x9c, 0x47, 0xac, 0xc5
+};
+static constexpr uint8_t kHdrIidGuid[16] = {
+    0x70, 0x76, 0xf0, 0x35, 0x6e, 0x70, 0xfb, 0x4b,
+    0x94, 0x76, 0x09, 0x07, 0x98, 0xc5, 0xeb, 0xf3
+};
+
+// ReShade 6.x internal private-data GUID used by DXGISwapChain::SetColorSpace1 and
+// d3d12::swapchain_impl::get_color_space() to track the swap chain's DXGI_COLOR_SPACE_TYPE.
+static constexpr GUID kReShadeColorSpaceGuid = {
+    0x018b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x05, 0xe5}
+};
+
+// Push-constant payload bound to register(b13, space50) in our RenoDX pixel shaders
+struct RenoDXShaderData {
+    float tone_map_type;          // 0=Vanilla, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard
+    float peak_nits;              // Target display peak brightness (nits)
+    float game_nits;              // Paper white brightness (nits, ref 203)
+    float display_max_nits;       // Game's configured peak nits (for native buffer normalization)
+    float exposure;               // 1.0 = neutral
+    float highlights;             // 1.0 = neutral
+    float shadows;                // 1.0 = neutral
+    float contrast;               // 1.0 = neutral
+    float saturation;             // 1.0 = neutral
+    float highlight_saturation;   // 1.0 = neutral
+    float blowout;                // 0.0..1.0
+    float flare;                  // 0.0..1.0 (smooth black-floor fix)
+    float hue_correction;         // 0.0..1.0
+    float color_grade_strength;   // 0.0..1.0
+    float vignette_strength;      // 0.0..1.0 (0 = remove HDR vignette)
+    float flags;                  // 1.0 = active
+};
+static_assert(sizeof(RenoDXShaderData) == 16 * sizeof(float), "RenoDXShaderData must be 16 floats");
+
+enum ShaderKind : uint8_t {
+    kShaderComposite = 0,
+    kShaderPqOutput  = 1,
+};
+
+struct Config {
+    // Display / Swapchain
+    int mode = 1;                       // 0 = off, 1 = auto (when Windows HDR active), 2 = force
+    float min_nits_override = -1.0f;    // < 0 = auto-detect from display (0.0 preserves true OLED black)
+    float max_nits_override = 0.0f;     // <= 0 = auto-detect from display
+    float max_ff_nits_override = 0.0f;  // <= 0 = auto-detect from display
+    int send_metadata = 0;              // 0 = let Win11 DWM manage metadata (recommended), 1 = static HDR10 metadata
+    int enable_tonemapper_hook = 1;     // 1 = inject pre-UI RenoDX tonemapper + PQ shoulder bypass
+
+    // RenoDX Tone Mapping & Color Grading
+    int enabled = 1;                    // Master RenoDX toggle
+    int tone_map_type = 1;              // 0=Vanilla, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard
+    float peak_nits = 0.0f;             // <= 0 = auto-sync with detected display max nits
+    float game_nits = 203.0f;           // Paper white (nits)
+    float exposure = 1.0f;
+    float highlights = 1.0f;
+    float shadows = 1.0f;
+    float contrast = 1.0f;
+    float saturation = 1.0f;
+    float highlight_saturation = 1.0f;
+    float blowout = 0.0f;
+    float flare = 0.0f;
+    float hue_correction = 0.5f;
+    float color_grade_strength = 1.0f;
+    float vignette_strength = 0.0f;     // Default 0.0 in Reference preset to eliminate arched HDR vignette
+};
+
+struct DisplayCaps {
+    bool initialized = false;
+    bool windows_hdr_active = false;
+    float min_nits = 0.0f;
+    float max_nits = 1000.0f;
+    float max_ff_nits = 250.0f;
+};
+
+// Fixed lock-free table for tracked Composite + PQ PSOs (64 slots with freed-slot reuse — fixes H5)
+static constexpr size_t kMaxTrackedPsos = 64;
+struct AtomicTrackedPso {
+    std::atomic<uint64_t> pipeline_handle{0};
+    std::atomic<uint64_t> layout_handle{0};
+    std::atomic<uint32_t> param_index{UINT32_MAX};
+    std::atomic<uint8_t>  kind{kShaderComposite};
+};
+
+// Per-command-list active tracked PSO state attached directly via ReShade private data (fixes M1:
+// unlimited command lists, O(1) lookup, and safe when Reset() and Draw() run on different threads)
+struct __declspec(uuid("4a9f2d81-7b3e-4c19-9f5a-8d2e1b6c3a40")) ActiveCmdPso {
+    uint64_t layout_handle = 0;
+    uint32_t param_index = UINT32_MAX;
+    uint8_t  kind = kShaderComposite;
+    bool     active = false;
+};
+
+// Global state
+std::mutex g_cfg_mutex;
+Config g_cfg{};
+std::atomic<int> g_enable_tonemapper_hook{1}; // Atomic copy for lock-free pipeline creation checks (M6)
+
+std::mutex g_caps_mutex;
+DisplayCaps g_last_caps{};
+bool g_caps_from_containing_output = false; // H3: don't let native try_enable_hdr clobber exact ContainingOutput peak
+uint32_t g_last_sc_width = 0;
+uint32_t g_last_sc_height = 0;
+int g_last_sc_format = 0;
+int g_last_sc_colorspace = 0;
+uint32_t g_last_rs_colorspace = 0;
+
+// Formal C++20 UB-free atomic seqlock snapshot of RenoDXShaderData (fixes M6 & L1)
+std::mutex g_shader_data_write_mutex;
+std::atomic<uint64_t> g_shader_data_seq{0};
+std::atomic<uint32_t> g_shader_data_words[16]{};
+
+std::atomic<bool> g_hook_installed{false};
+std::atomic<bool> g_hdr_applied{false};
+TryEnableHdrFn g_orig_try_enable_hdr = nullptr;
+void **g_patched_slot = nullptr;
+
+// Pipeline layout & PSO tracking (thread-safe across larp's multi-threaded PSO compilers)
+std::shared_mutex g_layout_mutex;
+std::unordered_map<uint64_t, uint32_t> g_layout_param_index;
+
+std::mutex g_pso_write_mutex;
+AtomicTrackedPso g_renodx_psos[kMaxTrackedPsos];
+std::atomic<uint32_t> g_renodx_pso_highwater{0};
+std::atomic<uint32_t> g_comp_pso_count{0};
+std::atomic<uint32_t> g_pq_pso_count{0};
+std::atomic<uint64_t> g_comp_draw_count{0};
+std::atomic<uint64_t> g_pq_draw_count{0};
+
+// Thread-local staging buffers for create_pipeline_layout & create_pipeline -> init_pipeline
+thread_local std::vector<reshade::api::pipeline_layout_param> tl_layout_params;
+thread_local uint32_t tl_replaced_param_index = UINT32_MAX;
+thread_local uint8_t  tl_replaced_kind = kShaderComposite;
+thread_local uint8_t  tl_replaced_variant = 0;
+
+uint64_t fnv1a64(const void *data, size_t size) {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(data);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < size; ++i) {
+        h ^= bytes[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+uint32_t read_u32_le(const uint8_t *p) {
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+// Generic DXBC ISG1/OSG1 Pixel Shader signature matcher (0 false positives across 50,142 cached shaders)
+bool matches_ps_dxbc_signature(const void *code, size_t code_size, size_t min_size, size_t max_size, uint64_t want_isg1, uint64_t want_osg1) {
+    if (!code || code_size < min_size || code_size > max_size) return false;
+    const auto *b = reinterpret_cast<const uint8_t *>(code);
+    if (std::memcmp(b, "DXBC", 4) != 0) return false;
+    const uint32_t total_size = read_u32_le(b + 24);
+    const uint32_t chunk_count = read_u32_le(b + 28);
+    if (total_size > code_size || chunk_count == 0 || chunk_count > 32) return false;
+    if (32u + chunk_count * 4u > code_size) return false;
+
+    bool is_ps = false;
+    bool isg_ok = false;
+    bool osg_ok = false;
+    for (uint32_t i = 0; i < chunk_count; ++i) {
+        const uint32_t off = read_u32_le(b + 32u + i * 4u);
+        if (off + 8u > code_size) continue;
+        const uint32_t clen = read_u32_le(b + off + 4u);
+        if (off + 8u + clen > code_size) continue;
+        if (std::memcmp(b + off, "DXIL", 4) == 0 && clen >= 4u) {
+            const uint32_t pver = read_u32_le(b + off + 8u);
+            if (((pver >> 16u) & 0xFFFFu) == 0u) is_ps = true;
+        } else if (std::memcmp(b + off, "ISG1", 4) == 0) {
+            if (fnv1a64(b + off, 8u + clen) == want_isg1) isg_ok = true;
+        } else if (std::memcmp(b + off, "OSG1", 4) == 0) {
+            if (fnv1a64(b + off, 8u + clen) == want_osg1) osg_ok = true;
+        }
+    }
+    return is_ps && isg_ok && osg_ok;
+}
+
+bool matches_composite_dxbc_signature(const void *code, size_t code_size) {
+    return matches_ps_dxbc_signature(code, code_size, 12000u, 65536u, kCompIsg1Hash, kCompOsg1Hash) ||
+           matches_ps_dxbc_signature(code, code_size, 12000u, 65536u, kCompDxcIsg1Hash, kCompDxcOsg1Hash);
+}
+
+bool matches_pq_dxbc_signature(const void *code, size_t code_size) {
+    return matches_ps_dxbc_signature(code, code_size, 8000u, 16000u, kPqIsg1Hash, kPqOsg1Hash) ||
+           matches_ps_dxbc_signature(code, code_size, 8000u, 16000u, kPqDxcIsg1Hash, kPqDxcOsg1Hash);
+}
+
+std::wstring get_addon_dir() {
+    wchar_t path[MAX_PATH] = {};
+    HMODULE self = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&get_addon_dir), &self)) {
+        GetModuleFileNameW(self, path, MAX_PATH);
+        wchar_t *slash = wcsrchr(path, L'\\');
+        if (slash) *(slash + 1) = L'\0';
+    }
+    return path;
+}
+
+void log_info(const char *fmt, ...) {
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    reshade::log::message(reshade::log::level::info, buf);
+}
+
+void log_warn(const char *fmt, ...) {
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    reshade::log::message(reshade::log::level::warning, buf);
+}
+
+float read_ini_float(const wchar_t *ini, const wchar_t *sec, const wchar_t *key, float fallback) {
+    wchar_t buf[64] = {};
+    GetPrivateProfileStringW(sec, key, L"", buf, 64, ini);
+    if (buf[0] == L'\0') return fallback;
+    wchar_t *end = nullptr;
+    float v = wcstof(buf, &end);
+    return (end != buf && std::isfinite(v)) ? v : fallback;
+}
+
+void write_ini_int(const wchar_t *ini, const wchar_t *sec, const wchar_t *key, int val) {
+    wchar_t buf[32];
+    swprintf_s(buf, L"%d", val);
+    WritePrivateProfileStringW(sec, key, buf, ini);
+}
+
+void write_ini_float(const wchar_t *ini, const wchar_t *sec, const wchar_t *key, float val) {
+    wchar_t buf[32];
+    swprintf_s(buf, L"%.4f", val);
+    WritePrivateProfileStringW(sec, key, buf, ini);
+}
+
+void resolve_effective_nits(const Config &cfg, const DisplayCaps &caps, float &min_nits, float &max_nits, float &max_ff_nits) {
+    min_nits = (cfg.min_nits_override >= 0.0f) ? cfg.min_nits_override : caps.min_nits;
+    max_nits = (cfg.max_nits_override > 0.0f) ? cfg.max_nits_override : caps.max_nits;
+    max_ff_nits = (cfg.max_ff_nits_override > 0.0f) ? cfg.max_ff_nits_override : caps.max_ff_nits;
+    min_nits = std::clamp(min_nits, 0.0f, 10.0f);
+    max_nits = std::clamp(max_nits, 100.0f, 10000.0f);
+    max_ff_nits = std::clamp(max_ff_nits, 50.0f, max_nits);
+}
+
+RenoDXShaderData compute_shader_data(const Config &cfg, const DisplayCaps &caps) {
+    float min_nits = 0.0f, disp_max_nits = 1000.0f, disp_max_ff = 250.0f;
+    resolve_effective_nits(cfg, caps, min_nits, disp_max_nits, disp_max_ff);
+    const float target_peak = (cfg.peak_nits > 0.0f) ? cfg.peak_nits : disp_max_nits;
+
+    RenoDXShaderData d{};
+    d.tone_map_type = static_cast<float>(cfg.tone_map_type);
+    d.peak_nits = std::clamp(target_peak, 200.0f, 4000.0f);
+    d.game_nits = std::clamp(cfg.game_nits, 80.0f, 500.0f);
+    d.display_max_nits = std::clamp(disp_max_nits, 200.0f, 10000.0f);
+    d.exposure = cfg.exposure;
+    d.highlights = cfg.highlights;
+    d.shadows = cfg.shadows;
+    d.contrast = cfg.contrast;
+    d.saturation = cfg.saturation;
+    d.highlight_saturation = cfg.highlight_saturation;
+    d.blowout = cfg.blowout;
+    d.flare = cfg.flare;
+    d.hue_correction = cfg.hue_correction;
+    d.color_grade_strength = cfg.color_grade_strength;
+    d.vignette_strength = cfg.vignette_strength;
+    d.flags = cfg.enabled ? 1.0f : 0.0f;
+    return d;
+}
+
+void publish_shader_data_from(const Config &cfg, const DisplayCaps &caps) {
+    const RenoDXShaderData d = compute_shader_data(cfg, caps);
+    uint32_t words[16];
+    static_assert(sizeof(words) == sizeof(RenoDXShaderData), "word array must match RenoDXShaderData");
+    std::memcpy(words, &d, sizeof(words));
+
+    std::lock_guard<std::mutex> wlock(g_shader_data_write_mutex);
+    const uint64_t seq = g_shader_data_seq.load(std::memory_order_relaxed);
+    g_shader_data_seq.store(seq + 1, std::memory_order_release);
+    for (size_t i = 0; i < 16; ++i) {
+        g_shader_data_words[i].store(words[i], std::memory_order_relaxed);
+    }
+    g_shader_data_seq.store(seq + 2, std::memory_order_release);
+}
+
+void publish_shader_data_locked_cfg(const Config &cfg) {
+    DisplayCaps caps{};
+    {
+        std::lock_guard<std::mutex> lock(g_caps_mutex);
+        caps = g_last_caps;
+    }
+    publish_shader_data_from(cfg, caps);
+}
+
+void publish_shader_data() {
+    Config cfg{};
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        cfg = g_cfg;
+    }
+    publish_shader_data_locked_cfg(cfg);
+}
+
+RenoDXShaderData read_shader_data_lockfree() {
+    uint32_t words[16];
+    for (;;) {
+        const uint64_t s1 = g_shader_data_seq.load(std::memory_order_acquire);
+        if (s1 & 1u) continue;
+        for (size_t i = 0; i < 16; ++i) {
+            words[i] = g_shader_data_words[i].load(std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s2 = g_shader_data_seq.load(std::memory_order_relaxed);
+        if (s1 == s2) {
+            RenoDXShaderData out{};
+            std::memcpy(&out, words, sizeof(out));
+            return out;
+        }
+    }
+}
+
+void save_config_to_ini(const Config &c) {
+    std::wstring ini = get_addon_dir() + L"larp-hdr.ini";
+    write_ini_int(ini.c_str(), L"HDR", L"Mode", c.mode);
+    write_ini_float(ini.c_str(), L"HDR", L"MinNits", c.min_nits_override);
+    write_ini_float(ini.c_str(), L"HDR", L"MaxNits", c.max_nits_override);
+    write_ini_float(ini.c_str(), L"HDR", L"MaxFullFrameNits", c.max_ff_nits_override);
+    write_ini_int(ini.c_str(), L"HDR", L"SendHDR10MetaData", c.send_metadata);
+    write_ini_int(ini.c_str(), L"HDR", L"EnableTonemapperHook", c.enable_tonemapper_hook);
+
+    write_ini_int(ini.c_str(), L"RenoDX", L"Enabled", c.enabled);
+    write_ini_int(ini.c_str(), L"RenoDX", L"ToneMapType", c.tone_map_type);
+    write_ini_float(ini.c_str(), L"RenoDX", L"PeakNits", c.peak_nits);
+    write_ini_float(ini.c_str(), L"RenoDX", L"GameNits", c.game_nits);
+    write_ini_float(ini.c_str(), L"RenoDX", L"Exposure", c.exposure);
+    write_ini_float(ini.c_str(), L"RenoDX", L"Highlights", c.highlights);
+    write_ini_float(ini.c_str(), L"RenoDX", L"Shadows", c.shadows);
+    write_ini_float(ini.c_str(), L"RenoDX", L"Contrast", c.contrast);
+    write_ini_float(ini.c_str(), L"RenoDX", L"Saturation", c.saturation);
+    write_ini_float(ini.c_str(), L"RenoDX", L"HighlightSaturation", c.highlight_saturation);
+    write_ini_float(ini.c_str(), L"RenoDX", L"Blowout", c.blowout);
+    write_ini_float(ini.c_str(), L"RenoDX", L"Flare", c.flare);
+    write_ini_float(ini.c_str(), L"RenoDX", L"HueCorrection", c.hue_correction);
+    write_ini_float(ini.c_str(), L"RenoDX", L"ColorGradeStrength", c.color_grade_strength);
+    write_ini_float(ini.c_str(), L"RenoDX", L"VignetteStrength", c.vignette_strength);
+}
+
+void load_config() {
+    Config copy{};
+    bool write_default = false;
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        std::wstring ini = get_addon_dir() + L"larp-hdr.ini";
+        if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            copy = g_cfg;
+            write_default = true;
+        } else {
+            g_cfg.mode = GetPrivateProfileIntW(L"HDR", L"Mode", 1, ini.c_str());
+            g_cfg.min_nits_override = read_ini_float(ini.c_str(), L"HDR", L"MinNits", -1.0f);
+            g_cfg.max_nits_override = read_ini_float(ini.c_str(), L"HDR", L"MaxNits", 0.0f);
+            g_cfg.max_ff_nits_override = read_ini_float(ini.c_str(), L"HDR", L"MaxFullFrameNits", 0.0f);
+            g_cfg.send_metadata = GetPrivateProfileIntW(L"HDR", L"SendHDR10MetaData", 0, ini.c_str());
+            g_cfg.enable_tonemapper_hook = GetPrivateProfileIntW(L"HDR", L"EnableTonemapperHook", 1, ini.c_str());
+
+            g_cfg.enabled = GetPrivateProfileIntW(L"RenoDX", L"Enabled", 1, ini.c_str());
+            g_cfg.tone_map_type = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"RenoDX", L"ToneMapType", 1, ini.c_str())), 0, 4);
+            g_cfg.peak_nits = read_ini_float(ini.c_str(), L"RenoDX", L"PeakNits", 0.0f);
+            g_cfg.game_nits = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"GameNits", 203.0f), 80.0f, 500.0f);
+            g_cfg.exposure = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Exposure", 1.0f), 0.0f, 2.0f);
+            g_cfg.highlights = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Highlights", 1.0f), 0.0f, 2.0f);
+            g_cfg.shadows = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Shadows", 1.0f), 0.0f, 2.0f);
+            g_cfg.contrast = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Contrast", 1.0f), 0.0f, 2.0f);
+            g_cfg.saturation = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Saturation", 1.0f), 0.0f, 2.0f);
+            g_cfg.highlight_saturation = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"HighlightSaturation", 1.0f), 0.0f, 2.0f);
+            g_cfg.blowout = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Blowout", 0.0f), 0.0f, 1.0f);
+            g_cfg.flare = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Flare", 0.0f), 0.0f, 1.0f);
+            g_cfg.hue_correction = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"HueCorrection", 0.5f), 0.0f, 1.0f);
+            g_cfg.color_grade_strength = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"ColorGradeStrength", 1.0f), 0.0f, 1.0f);
+            g_cfg.vignette_strength = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"VignetteStrength", 0.0f), 0.0f, 1.0f);
+            copy = g_cfg;
+        }
+        g_enable_tonemapper_hook.store(copy.enable_tonemapper_hook, std::memory_order_relaxed);
+    }
+    if (write_default) {
+        save_config_to_ini(copy);
+    }
+    publish_shader_data_locked_cfg(copy);
+}
+
+Config snapshot_config() {
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    return g_cfg;
+}
+
+bool read_output_desc(IDXGIOutput *output, DXGI_OUTPUT_DESC1 &desc) {
+    if (!output) return false;
+    IDXGIOutput6 *output6 = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void **>(&output6))) && output6) {
+        ok = SUCCEEDED(output6->GetDesc1(&desc));
+        output6->Release();
+    }
+    return ok;
+}
+
+void fill_caps_from_desc(const DXGI_OUTPUT_DESC1 &desc, DisplayCaps &caps) {
+    caps.initialized = true;
+    const bool is_hdr = (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    caps.windows_hdr_active = is_hdr;
+    if (is_hdr) {
+        // Preserve 0.0 nits for OLEDs (DXGI reports MinLuminance == 0.0f on true-black displays).
+        caps.min_nits = (std::isfinite(desc.MinLuminance) && desc.MinLuminance >= 0.0f && desc.MinLuminance < 10.0f)
+                            ? desc.MinLuminance
+                            : 0.0f;
+        caps.max_nits = (std::isfinite(desc.MaxLuminance) && desc.MaxLuminance >= 100.0f && desc.MaxLuminance <= 10000.0f)
+                            ? desc.MaxLuminance
+                            : 1000.0f;
+        caps.max_ff_nits = (std::isfinite(desc.MaxFullFrameLuminance) && desc.MaxFullFrameLuminance >= 50.0f &&
+                            desc.MaxFullFrameLuminance <= caps.max_nits)
+                               ? desc.MaxFullFrameLuminance
+                               : (caps.max_nits * 0.25f);
+    }
+}
+
+DisplayCaps query_display_caps(IDXGIOutput *preferred_output = nullptr) {
+    DisplayCaps caps{};
+    {
+        std::lock_guard<std::mutex> lock(g_caps_mutex);
+
+        if (preferred_output) {
+            DXGI_OUTPUT_DESC1 desc{};
+            if (read_output_desc(preferred_output, desc)) {
+                log_info("DXGI ContainingOutput cs=%d min=%.4f max=%.1f maxFF=%.1f",
+                         static_cast<int>(desc.ColorSpace),
+                         desc.MinLuminance, desc.MaxLuminance, desc.MaxFullFrameLuminance);
+                fill_caps_from_desc(desc, caps);
+                g_last_caps = caps;
+                g_caps_from_containing_output = true;
+                goto done;
+            }
+        }
+
+        HMONITOR target_mon = nullptr;
+        if (HWND fg = GetForegroundWindow()) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(fg, &pid);
+            if (pid == GetCurrentProcessId()) {
+                target_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+            }
+        }
+
+        IDXGIFactory1 *factory = nullptr;
+        HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory));
+        if (FAILED(hr) || !factory) {
+            log_warn("CreateDXGIFactory1 failed (hr=0x%08X).", static_cast<unsigned>(hr));
+            return g_last_caps;
+        }
+
+        bool found_target = false;
+        bool found_hdr = false;
+        for (UINT ai = 0; !found_target; ++ai) {
+            IDXGIAdapter1 *adapter = nullptr;
+            if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+            if (!adapter) continue;
+
+            for (UINT oi = 0; !found_target; ++oi) {
+                IDXGIOutput *output = nullptr;
+                if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+                if (!output) continue;
+
+                DXGI_OUTPUT_DESC1 desc{};
+                if (read_output_desc(output, desc)) {
+                    const bool is_hdr = (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                    log_info("DXGI Output[%u:%u] cs=%d min=%.4f max=%.1f maxFF=%.1f",
+                             ai, oi, static_cast<int>(desc.ColorSpace),
+                             desc.MinLuminance, desc.MaxLuminance, desc.MaxFullFrameLuminance);
+                    if (target_mon && desc.Monitor == target_mon) {
+                        fill_caps_from_desc(desc, caps);
+                        found_target = true;
+                    } else if (is_hdr && !found_hdr) {
+                        fill_caps_from_desc(desc, caps);
+                        found_hdr = true;
+                    }
+                }
+                output->Release();
+            }
+            adapter->Release();
+        }
+        factory->Release();
+        g_last_caps = caps;
+    }
+done:
+    publish_shader_data();
+    return caps;
+}
+
+// ---------------------------------------------------------------------------
+// Xbox GDK XDisplayTryEnableHdrMode VTable Hook
+// ---------------------------------------------------------------------------
+uint32_t __stdcall hook_try_enable_hdr(const void *self, uint32_t preference, XDisplayHdrModeInfo *info) {
+    uint32_t orig_res = 2;
+    if (g_orig_try_enable_hdr) {
+        orig_res = g_orig_try_enable_hdr(self, preference, info);
+        if (orig_res == 1) {
+            if (info) {
+                // H3: Query DXGI display caps once on first call so OLED 0.0000 min_nits fix applies even on startup calls
+                bool need_initial_query = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_caps_mutex);
+                    need_initial_query = !g_last_caps.initialized;
+                }
+                if (need_initial_query) {
+                    query_display_caps();
+                }
+
+                float orig_min = info->minToneMapLuminance;
+                float orig_max = info->maxToneMapLuminance;
+                float orig_ff  = info->maxFullFrameToneMapLuminance;
+                bool need_publish = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_caps_mutex);
+                    g_last_caps.windows_hdr_active = true;
+                    // M8: Preserve true 0.0000 OLED min_nits if DXGI detected it (native larp may clamp min to 0.001)
+                    if (g_last_caps.initialized && g_last_caps.min_nits <= 0.0001f && info->minToneMapLuminance > 0.0001f) {
+                        info->minToneMapLuminance = g_last_caps.min_nits;
+                    }
+                    // H3: Never clobber exact ContainingOutput max_nits with generic native values
+                    if (!g_caps_from_containing_output) {
+                        if (std::isfinite(orig_max) && orig_max >= 100.0f) {
+                            g_last_caps.max_nits = orig_max;
+                            need_publish = true;
+                        }
+                        if (std::isfinite(orig_ff) && orig_ff >= 50.0f) {
+                            g_last_caps.max_ff_nits = orig_ff;
+                        }
+                    }
+                    g_last_caps.initialized = true;
+                }
+                log_info("Native larp try_enable_hdr(pref=%u) -> Enabled (1): min=%.4f->%.4f max=%.1f maxFF=%.1f",
+                         preference, orig_min, info->minToneMapLuminance, orig_max, orig_ff);
+                if (need_publish) publish_shader_data();
+            } else {
+                log_info("Native larp try_enable_hdr(pref=%u) -> Enabled (1); passing through.", preference);
+            }
+            return orig_res;
+        }
+    }
+
+    const Config cfg = snapshot_config();
+    const DisplayCaps caps = query_display_caps();
+    if (cfg.mode == 0 || (cfg.mode == 1 && !caps.windows_hdr_active)) {
+        log_info("try_enable_hdr(pref=%u) -> Disabled (mode=%d, windows_hdr=%d)",
+                 preference, cfg.mode, caps.windows_hdr_active ? 1 : 0);
+        return orig_res;
+    }
+
+    float min_nits = 0.0f, max_nits = 1000.0f, max_ff_nits = 250.0f;
+    resolve_effective_nits(cfg, caps, min_nits, max_nits, max_ff_nits);
+    if (info) {
+        info->minToneMapLuminance = min_nits;
+        info->maxToneMapLuminance = max_nits;
+        info->maxFullFrameToneMapLuminance = max_ff_nits;
+    }
+
+    log_info("try_enable_hdr(pref=%u) -> Enabled (1), nits: min=%.4f, max=%.1f, maxFF=%.1f (windows_hdr=%d)",
+             preference, min_nits, max_nits, max_ff_nits, caps.windows_hdr_active ? 1 : 0);
+    return 1; // XDisplayHdrModeResult::Enabled
+}
+
+bool ptr_in_range(const void *p, uintptr_t base, uintptr_t end, size_t size = sizeof(void *)) {
+    uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return a >= base && (a + size) <= end && (a + size) >= a;
+}
+
+bool try_validate_and_patch_object(uintptr_t cand_ptr, uintptr_t img_base, uintptr_t img_end) {
+    if (!ptr_in_range(reinterpret_cast<const void *>(cand_ptr), img_base, img_end, sizeof(LarpObject)))
+        return false;
+
+    const auto *obj = reinterpret_cast<const LarpObject *>(cand_ptr);
+    if (obj->area_len != 3) return false;
+    if (!ptr_in_range(obj->area_ptr, img_base, img_end, 3)) return false;
+    if (std::memcmp(obj->area_ptr, "hdr", 3) != 0) return false;
+
+    if (!ptr_in_range(obj->vtable, img_base, img_end, 5 * sizeof(void *))) return false;
+    if (obj->vtable[1] != obj->vtable[2]) return false;
+    if (!ptr_in_range(obj->vtable[4], img_base, img_end, 1)) return false;
+
+    void **slot = &obj->vtable[4];
+    DWORD old_prot = 0;
+    if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old_prot)) {
+        log_warn("VirtualProtect failed on HDR_VTABLE[4] (err=%lu)", GetLastError());
+        return false;
+    }
+
+    g_orig_try_enable_hdr = reinterpret_cast<TryEnableHdrFn>(
+        InterlockedExchangePointer(slot, reinterpret_cast<void *>(&hook_try_enable_hdr)));
+    g_patched_slot = slot;
+
+    DWORD tmp = 0;
+    VirtualProtect(slot, sizeof(void *), old_prot, &tmp);
+
+    log_info("Patched HDR_VTABLE[4] at %p (orig=%p, hook=%p)",
+             static_cast<void *>(slot),
+             reinterpret_cast<void *>(g_orig_try_enable_hdr),
+             reinterpret_cast<void *>(&hook_try_enable_hdr));
+    return true;
+}
+
+bool install_larp_hdr_hook() {
+    if (g_hook_installed.exchange(true)) return g_patched_slot != nullptr;
+
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return false;
+
+    auto *base = reinterpret_cast<const uint8_t *>(exe);
+    auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    const uintptr_t img_base = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t img_end = img_base + nt->OptionalHeader.SizeOfImage;
+
+    const auto *sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) continue;
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_READ)) continue;
+        if (sec->Misc.VirtualSize < 40) continue;
+
+        const uint8_t *s_start = base + sec->VirtualAddress;
+        const size_t s_len = sec->Misc.VirtualSize;
+        if (reinterpret_cast<uintptr_t>(s_start) + s_len > img_end) continue;
+
+        for (size_t off = 0; off + 32 <= s_len; off += 8) {
+            const bool pair_fwd =
+                (std::memcmp(s_start + off, kHdrProviderGuid, 16) == 0 &&
+                 std::memcmp(s_start + off + 16, kHdrIidGuid, 16) == 0);
+            const bool pair_rev =
+                (!pair_fwd &&
+                 std::memcmp(s_start + off, kHdrIidGuid, 16) == 0 &&
+                 std::memcmp(s_start + off + 16, kHdrProviderGuid, 16) == 0);
+            if (!pair_fwd && !pair_rev) continue;
+
+            if (off + 40 <= s_len) {
+                uintptr_t cand = *reinterpret_cast<const uintptr_t *>(s_start + off + 32);
+                if (try_validate_and_patch_object(cand, img_base, img_end)) return true;
+            }
+            if (off >= 8) {
+                uintptr_t cand = *reinterpret_cast<const uintptr_t *>(s_start + off - 8);
+                if (try_validate_and_patch_object(cand, img_base, img_end)) return true;
+            }
+        }
+    }
+
+    log_warn("Could not locate larp HDR_VTABLE via Xbox GDK GUIDs (non-larp host or changed layout).");
+    return false;
+}
+
+void remove_larp_hdr_hook() {
+    if (g_patched_slot && g_orig_try_enable_hdr) {
+        DWORD old_prot = 0;
+        if (VirtualProtect(g_patched_slot, sizeof(void *), PAGE_READWRITE, &old_prot)) {
+            InterlockedExchangePointer(g_patched_slot, reinterpret_cast<void *>(g_orig_try_enable_hdr));
+            DWORD tmp = 0;
+            VirtualProtect(g_patched_slot, sizeof(void *), old_prot, &tmp);
+        }
+        g_patched_slot = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Swapchain HDR10 / scRGB Color Space + ReShade Notification
+// ---------------------------------------------------------------------------
+void apply_hdr_colorspace(reshade::api::swapchain *swapchain, const char *reason) {
+    if (!swapchain) return;
+    auto *sc = reinterpret_cast<IDXGISwapChain *>(swapchain->get_native());
+    if (!sc) return;
+
+    IDXGISwapChain3 *sc3 = nullptr;
+    if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&sc3))) || !sc3) {
+        log_warn("(%s) Swapchain does not implement IDXGISwapChain3.", reason);
+        return;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    if (SUCCEEDED(sc3->GetDesc1(&desc))) {
+        IDXGIOutput *containing_output = nullptr;
+        sc3->GetContainingOutput(&containing_output);
+        const DisplayCaps caps = query_display_caps(containing_output);
+        if (containing_output) containing_output->Release();
+
+        const Config cfg = snapshot_config();
+
+        DXGI_COLOR_SPACE_TYPE target_cs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        bool is_hdr_fmt = false;
+
+        if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+            target_cs = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; // HDR10 PQ
+            is_hdr_fmt = true;
+        } else if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            target_cs = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709; // scRGB
+            is_hdr_fmt = true;
+        }
+
+        const bool hdr_allowed = (cfg.mode == 2) || (cfg.mode == 1 && caps.windows_hdr_active);
+
+        if (is_hdr_fmt && hdr_allowed) {
+            UINT support = 0;
+            HRESULT hr_chk = sc3->CheckColorSpaceSupport(target_cs, &support);
+            HRESULT hr_set = sc3->SetColorSpace1(target_cs);
+            HRESULT hr_priv = E_FAIL;
+            if (SUCCEEDED(hr_set)) {
+                g_hdr_applied.store(true, std::memory_order_relaxed);
+                hr_priv = sc3->SetPrivateData(kReShadeColorSpaceGuid, sizeof(target_cs), &target_cs);
+            }
+            const auto rs_cs = swapchain->get_color_space();
+            {
+                std::lock_guard<std::mutex> lock(g_caps_mutex);
+                g_last_sc_width = desc.Width;
+                g_last_sc_height = desc.Height;
+                g_last_sc_format = static_cast<int>(desc.Format);
+                g_last_sc_colorspace = static_cast<int>(target_cs);
+                g_last_rs_colorspace = static_cast<uint32_t>(rs_cs);
+            }
+            log_info("(%s) SwapChain %ux%u fmt=%d -> SetColorSpace1(%d) hr=0x%08X (support=0x%X, chk=0x%08X), SetPrivateData hr=0x%08X, ReShade cs=%u",
+                     reason, desc.Width, desc.Height, static_cast<int>(desc.Format),
+                     static_cast<int>(target_cs), static_cast<unsigned>(hr_set), support, static_cast<unsigned>(hr_chk),
+                     static_cast<unsigned>(hr_priv), static_cast<unsigned>(rs_cs));
+
+            if (SUCCEEDED(hr_set) && cfg.send_metadata && target_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                IDXGISwapChain4 *sc4 = nullptr;
+                if (SUCCEEDED(sc3->QueryInterface(__uuidof(IDXGISwapChain4), reinterpret_cast<void **>(&sc4))) && sc4) {
+                    float min_nits = 0.0f, max_nits = 1000.0f, max_ff_nits = 250.0f;
+                    resolve_effective_nits(cfg, caps, min_nits, max_nits, max_ff_nits);
+
+                    DXGI_HDR_METADATA_HDR10 meta{};
+                    meta.RedPrimary[0] = 35400;   meta.RedPrimary[1] = 14600;
+                    meta.GreenPrimary[0] = 8500;  meta.GreenPrimary[1] = 39850;
+                    meta.BluePrimary[0] = 6550;   meta.BluePrimary[1] = 2300;
+                    meta.WhitePoint[0] = 15635;   meta.WhitePoint[1] = 16450;
+                    meta.MaxMasteringLuminance = static_cast<UINT>(std::lround(std::clamp(max_nits, 1.0f, 10000.0f)));
+                    meta.MinMasteringLuminance = static_cast<UINT>(std::lround(std::clamp(min_nits * 10000.0f, 0.0f, 50000.0f)));
+                    meta.MaxContentLightLevel = 0;
+                    meta.MaxFrameAverageLightLevel = 0;
+
+                    HRESULT hr_meta = sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
+                    log_info("SetHDRMetaData(HDR10, max=%u nits, min=%.4f nits, maxCLL=0, maxFALL=0) hr=0x%08X",
+                             meta.MaxMasteringLuminance, min_nits, static_cast<unsigned>(hr_meta));
+                    sc4->Release();
+                }
+            }
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(g_caps_mutex);
+                g_last_sc_width = desc.Width;
+                g_last_sc_height = desc.Height;
+                g_last_sc_format = static_cast<int>(desc.Format);
+                g_last_sc_colorspace = static_cast<int>(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                g_last_rs_colorspace = static_cast<uint32_t>(swapchain->get_color_space());
+            }
+            if (g_hdr_applied.exchange(false, std::memory_order_relaxed)) {
+                DXGI_COLOR_SPACE_TYPE sdr_cs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+                HRESULT hr_set = sc3->SetColorSpace1(sdr_cs);
+                if (SUCCEEDED(hr_set)) {
+                    sc3->SetPrivateData(kReShadeColorSpaceGuid, sizeof(sdr_cs), &sdr_cs);
+                }
+                IDXGISwapChain4 *sc4 = nullptr;
+                if (SUCCEEDED(sc3->QueryInterface(__uuidof(IDXGISwapChain4), reinterpret_cast<void **>(&sc4))) && sc4) {
+                    sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
+                    sc4->Release();
+                }
+                log_info("(%s) SwapChain %ux%u fmt=%d -> Restored SDR color space (hr=0x%08X) & cleared HDR metadata",
+                         reason, desc.Width, desc.Height, static_cast<int>(desc.Format), static_cast<unsigned>(hr_set));
+            } else {
+                log_info("(%s) SwapChain %ux%u fmt=%d (SDR format or HDR disabled, no HDR colorspace set)",
+                         reason, desc.Width, desc.Height, static_cast<int>(desc.Format));
+            }
+        }
+    }
+    sc3->Release();
+}
+
+void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize) {
+    if (!swapchain) return;
+    if (swapchain->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+    apply_hdr_colorspace(swapchain, resize ? "resize" : "init_swapchain");
+}
+
+// ---------------------------------------------------------------------------
+// Pre-UI RenoDX Tonemapper (all 12 PS_Composite*) + Final PQ Output (6c948c6e)
+// ---------------------------------------------------------------------------
+bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_count, reshade::api::pipeline_layout_param *&params) {
+    if (!device || device->get_api() != reshade::api::device_api::d3d12) return false;
+    if (g_enable_tonemapper_hook.load(std::memory_order_relaxed) == 0) return false;
+    if (param_count == 0 || !params) return false;
+
+    constexpr uint32_t kPixelBit = static_cast<uint32_t>(reshade::api::shader_stage::pixel);
+    constexpr uint32_t kAllowedStages = kPixelBit | static_cast<uint32_t>(reshade::api::shader_stage::vertex);
+    bool has_pixel_stage = false;
+    bool has_disallowed_stage = false;
+    uint32_t est_dwords = 0;
+    auto check_vis = [&](reshade::api::shader_stage vis) {
+        const uint32_t bits = static_cast<uint32_t>(vis);
+        if (bits & kPixelBit) has_pixel_stage = true;
+        if (bits & ~kAllowedStages) has_disallowed_stage = true;
+    };
+    for (uint32_t i = 0; i < param_count; ++i) {
+        const auto &p = params[i];
+        if (p.type == reshade::api::pipeline_layout_param_type::push_constants) {
+            if (p.push_constants.dx_register_space == 50) return false; // already injected
+            check_vis(p.push_constants.visibility);
+            est_dwords += p.push_constants.count;
+        } else if (p.type == reshade::api::pipeline_layout_param_type::push_descriptors) {
+            check_vis(p.push_descriptors.visibility);
+            est_dwords += 2u;
+        } else if (p.type == reshade::api::pipeline_layout_param_type::descriptor_table_with_flags ||
+                   p.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges_and_flags) {
+            const uint32_t rc = p.descriptor_table_with_flags.count;
+            const auto *r = p.descriptor_table_with_flags.ranges;
+            bool is_static_sampler = false;
+            if (rc > 0 && r) {
+                for (uint32_t j = 0; j < rc; ++j) {
+                    check_vis(r[j].visibility);
+                }
+                if (rc == 1 && r[0].static_samplers != nullptr) {
+                    is_static_sampler = true;
+                }
+            }
+            // M7: ReShade 6.x pads static-sampler slots with 1 dummy DWORD root constant in D3D12
+            est_dwords += is_static_sampler ? 1u : 2u;
+        } else {
+            const uint32_t rc = p.descriptor_table.count;
+            const auto *r = p.descriptor_table.ranges;
+            if (rc > 0 && r) {
+                for (uint32_t j = 0; j < rc; ++j) {
+                    check_vis(r[j].visibility);
+                }
+            }
+            est_dwords += 2u;
+        }
+    }
+
+    // Only extend vertex+pixel graphics root signatures (PS_Composite* uses vertex + pixel params;
+    // 6c948c6e uses pixel-only params). Leaving compute (`all`) and mesh/amplification/geometry
+    // root signatures untouched preserves ~85%+ of cached PSO blobs on disk when installing/removing.
+    if (!has_pixel_stage || has_disallowed_stage || (est_dwords + 16u) > 64u) return false;
+
+    tl_layout_params.assign(params, params + param_count);
+    reshade::api::pipeline_layout_param extra{};
+    extra.type = reshade::api::pipeline_layout_param_type::push_constants;
+    extra.push_constants.binding = 0;
+    extra.push_constants.dx_register_index = 13;
+    extra.push_constants.dx_register_space = 50;
+    extra.push_constants.count = 16;
+    extra.push_constants.visibility = reshade::api::shader_stage::pixel;
+    tl_layout_params.push_back(extra);
+
+    param_count = static_cast<uint32_t>(tl_layout_params.size());
+    params = tl_layout_params.data();
+    return true;
+}
+
+// M7: Inspect finalized `params` directly instead of relying on thread_local state that could leak on failed creation
+void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count, const reshade::api::pipeline_layout_param *params, reshade::api::pipeline_layout layout) {
+    if (!device || device->get_api() != reshade::api::device_api::d3d12) return;
+    if (layout.handle == 0 || !params) return;
+
+    for (uint32_t i = 0; i < param_count; ++i) {
+        const auto &p = params[i];
+        if (p.type == reshade::api::pipeline_layout_param_type::push_constants &&
+            p.push_constants.dx_register_index == 13 &&
+            p.push_constants.dx_register_space == 50 &&
+            p.push_constants.count >= 16) {
+            std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
+            g_layout_param_index[layout.handle] = i;
+            return;
+        }
+    }
+}
+
+void on_destroy_pipeline_layout(reshade::api::device *, reshade::api::pipeline_layout layout) {
+    if (layout.handle == 0) return;
+    std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
+    g_layout_param_index.erase(layout.handle);
+}
+
+void select_composite_dxil(uint8_t variant_flags, const void *&out_code, size_t &out_size) {
+    switch (variant_flags & 7u) {
+        case 1u: out_code = kRenoDxCompDM;        out_size = sizeof(kRenoDxCompDM);        break;
+        case 2u: out_code = kRenoDxCompNMB;       out_size = sizeof(kRenoDxCompNMB);       break;
+        case 3u: out_code = kRenoDxCompNMBDM;     out_size = sizeof(kRenoDxCompNMBDM);     break;
+        case 4u: out_code = kRenoDxCompMLUT;      out_size = sizeof(kRenoDxCompMLUT);      break;
+        case 5u: out_code = kRenoDxCompMLUTDM;    out_size = sizeof(kRenoDxCompMLUTDM);    break;
+        case 6u: out_code = kRenoDxCompMLUTNMB;   out_size = sizeof(kRenoDxCompMLUTNMB);   break;
+        case 7u: out_code = kRenoDxCompMLUTNMBDM; out_size = sizeof(kRenoDxCompMLUTNMBDM); break;
+        default: out_code = kRenoDxCompPlain;     out_size = sizeof(kRenoDxCompPlain);     break;
+    }
+}
+
+bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_layout layout, uint32_t subobject_count, const reshade::api::pipeline_subobject *subobjects) {
+    tl_replaced_param_index = UINT32_MAX;
+    tl_replaced_kind = kShaderComposite;
+    tl_replaced_variant = 0;
+    if (!device || device->get_api() != reshade::api::device_api::d3d12) return false;
+    if (g_enable_tonemapper_hook.load(std::memory_order_relaxed) == 0 || !subobjects) return false;
+
+    for (uint32_t i = 0; i < subobject_count; ++i) {
+        if (subobjects[i].type != reshade::api::pipeline_subobject_type::pixel_shader) continue;
+        auto *shader = static_cast<reshade::api::shader_desc *>(subobjects[i].data);
+        if (!shader || !shader->code) return false;
+
+        const size_t sz = shader->code_size;
+        bool matched = false;
+        uint8_t kind = kShaderComposite;
+        uint8_t variant_flags = 0;
+
+        // 1. Check final PQ display output shader (6c948c6e56430fb7 — H2: all larp forks + ISG1/OSG1 fallback)
+        bool pq_size_hit = false;
+        for (const auto &entry : kKnownPqShaders) {
+            if (sz == entry.size) {
+                pq_size_hit = true;
+                break;
+            }
+        }
+        if (pq_size_hit) {
+            const uint64_t h = fnv1a64(shader->code, sz);
+            for (const auto &entry : kKnownPqShaders) {
+                if (sz == entry.size && h == entry.hash) {
+                    matched = true;
+                    kind = kShaderPqOutput;
+                    break;
+                }
+            }
+        }
+        if (!matched && matches_pq_dxbc_signature(shader->code, sz)) {
+            matched = true;
+            kind = kShaderPqOutput;
+        }
+
+        if (!matched) {
+            // 2. Check known PS_Composite* hashes (shader-replace + 12 larp-dilih + 12 standard larp)
+            bool size_hit = false;
+            for (const auto &entry : kKnownCompositeShaders) {
+                if (sz == entry.size) {
+                    size_hit = true;
+                    break;
+                }
+            }
+            if (size_hit) {
+                const uint64_t h = fnv1a64(shader->code, sz);
+                for (const auto &entry : kKnownCompositeShaders) {
+                    if (sz == entry.size && h == entry.hash) {
+                        matched = true;
+                        kind = kShaderComposite;
+                        variant_flags = entry.variant_flags;
+                        break;
+                    }
+                }
+            }
+            // 3. Universal DXBC ISG1/OSG1 fallback for any future larp translator build (M4: detect MaskedLUTs by size)
+            if (!matched && matches_composite_dxbc_signature(shader->code, sz)) {
+                matched = true;
+                kind = kShaderComposite;
+                variant_flags = (sz >= 35000u) ? 4u : 0u;
+            }
+        }
+
+        if (!matched) return false;
+
+        uint32_t param_idx = UINT32_MAX;
+        {
+            std::shared_lock<std::shared_mutex> lock(g_layout_mutex);
+            auto it = g_layout_param_index.find(layout.handle);
+            if (it != g_layout_param_index.end()) param_idx = it->second;
+        }
+        if (param_idx == UINT32_MAX) {
+            log_warn("Matched %s pixel shader (size=%zu), but its root signature lacks b13/space50; skipping.",
+                     kind == kShaderPqOutput ? "PQ-output" : "PS_Composite", sz);
+            return false;
+        }
+
+        if (kind == kShaderPqOutput) {
+            shader->code = kRenoDxPq6c94;
+            shader->code_size = sizeof(kRenoDxPq6c94);
+        } else {
+            const void *rep_code = nullptr;
+            size_t rep_size = 0;
+            select_composite_dxil(variant_flags, rep_code, rep_size);
+            shader->code = rep_code;
+            shader->code_size = rep_size;
+        }
+        tl_replaced_param_index = param_idx;
+        tl_replaced_kind = kind;
+        tl_replaced_variant = variant_flags;
+        return true;
+    }
+    return false;
+}
+
+void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layout layout, uint32_t, const reshade::api::pipeline_subobject *, reshade::api::pipeline pipeline) {
+    if (!device || device->get_api() != reshade::api::device_api::d3d12) return;
+    if (tl_replaced_param_index != UINT32_MAX && pipeline.handle != 0) {
+        const uint8_t kind = tl_replaced_kind;
+        const uint8_t variant = tl_replaced_variant;
+        const uint32_t param_idx = tl_replaced_param_index;
+        bool stored = false;
+        {
+            std::lock_guard<std::mutex> lock(g_pso_write_mutex);
+            const uint32_t hw = g_renodx_pso_highwater.load(std::memory_order_relaxed);
+            uint32_t slot = hw;
+            // H5: Reuse any freed (zeroed) slot before expanding highwater
+            for (uint32_t i = 0; i < hw; ++i) {
+                if (g_renodx_psos[i].pipeline_handle.load(std::memory_order_relaxed) == 0) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < kMaxTrackedPsos) {
+                g_renodx_psos[slot].layout_handle.store(layout.handle, std::memory_order_relaxed);
+                g_renodx_psos[slot].param_index.store(param_idx, std::memory_order_relaxed);
+                g_renodx_psos[slot].kind.store(kind, std::memory_order_relaxed);
+                g_renodx_psos[slot].pipeline_handle.store(pipeline.handle, std::memory_order_release);
+                if (slot == hw) {
+                    g_renodx_pso_highwater.store(hw + 1, std::memory_order_release);
+                }
+                if (kind == kShaderPqOutput) {
+                    g_pq_pso_count.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    g_comp_pso_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                stored = true;
+            }
+        }
+        if (stored) {
+            log_info("Injected RenoDX %s (variant=%u) into PSO (handle=0x%llX, root_param=%u)",
+                     kind == kShaderPqOutput ? "PQ shoulder bypass" : "pre-UI tonemapper",
+                     static_cast<unsigned>(variant),
+                     static_cast<unsigned long long>(pipeline.handle),
+                     param_idx);
+        } else {
+            log_warn("RenoDX tracked PSO table full (%zu slots); could not register handle=0x%llX",
+                     kMaxTrackedPsos, static_cast<unsigned long long>(pipeline.handle));
+        }
+    }
+    tl_replaced_param_index = UINT32_MAX;
+    tl_replaced_kind = kShaderComposite;
+    tl_replaced_variant = 0;
+}
+
+void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline) {
+    const uint32_t hw = g_renodx_pso_highwater.load(std::memory_order_acquire);
+    if (pipeline.handle == 0 || hw == 0) return;
+    bool found = false;
+    for (uint32_t i = 0; i < hw; ++i) {
+        if (g_renodx_psos[i].pipeline_handle.load(std::memory_order_acquire) == pipeline.handle) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) return;
+
+    std::lock_guard<std::mutex> lock(g_pso_write_mutex);
+    const uint32_t n = g_renodx_pso_highwater.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (g_renodx_psos[i].pipeline_handle.load(std::memory_order_relaxed) == pipeline.handle) {
+            const uint8_t kind = g_renodx_psos[i].kind.load(std::memory_order_relaxed);
+            g_renodx_psos[i].pipeline_handle.store(0, std::memory_order_release);
+            if (kind == kShaderPqOutput) {
+                g_pq_pso_count.fetch_sub(1, std::memory_order_relaxed);
+            } else {
+                g_comp_pso_count.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
+void on_init_command_list(reshade::api::command_list *cmd_list) {
+    if (!cmd_list || cmd_list->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+    if (!cmd_list->get_private_data<ActiveCmdPso>()) {
+        cmd_list->create_private_data<ActiveCmdPso>();
+    }
+}
+
+void on_destroy_command_list(reshade::api::command_list *cmd_list) {
+    if (!cmd_list) return;
+    if (cmd_list->get_private_data<ActiveCmdPso>()) {
+        cmd_list->destroy_private_data<ActiveCmdPso>();
+    }
+}
+
+void on_reset_command_list(reshade::api::command_list *cmd_list) {
+    if (!cmd_list) return;
+    if (auto *st = cmd_list->get_private_data<ActiveCmdPso>()) {
+        st->active = false;
+        st->layout_handle = 0;
+        st->param_index = UINT32_MAX;
+    }
+}
+
+// Lock-free hot path: zero mutexes, acquire ordering (M6), null-handle guard (H5), per-cmd-list state (M1)
+void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeline_stage stages, reshade::api::pipeline pipeline) {
+    if ((stages & reshade::api::pipeline_stage::pixel_shader) == static_cast<reshade::api::pipeline_stage>(0)) return;
+    auto *st = cmd_list ? cmd_list->get_private_data<ActiveCmdPso>() : nullptr;
+
+    // H5: Never match zeroed/destroyed slots on null pipeline handle
+    if (pipeline.handle == 0) {
+        if (st) st->active = false;
+        return;
+    }
+
+    const uint32_t hw = g_renodx_pso_highwater.load(std::memory_order_acquire);
+    if (hw == 0) return;
+
+    for (uint32_t i = 0; i < hw; ++i) {
+        if (g_renodx_psos[i].pipeline_handle.load(std::memory_order_acquire) == pipeline.handle) {
+            const reshade::api::pipeline_layout layout = {g_renodx_psos[i].layout_handle.load(std::memory_order_relaxed)};
+            const uint32_t param_idx = g_renodx_psos[i].param_index.load(std::memory_order_relaxed);
+            const uint8_t kind = g_renodx_psos[i].kind.load(std::memory_order_relaxed);
+            if (cmd_list && layout.handle != 0 && param_idx != UINT32_MAX) {
+                const RenoDXShaderData data = read_shader_data_lockfree();
+                cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, param_idx, 0, 16, &data);
+                if (st) {
+                    st->layout_handle = layout.handle;
+                    st->param_index = param_idx;
+                    st->kind = kind;
+                    st->active = true;
+                }
+                if (kind == kShaderPqOutput) {
+                    g_pq_draw_count.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    g_comp_draw_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            return;
+        }
+    }
+
+    // Non-tracked PSO bound on this command list -> clear active state
+    if (st && st->active) {
+        st->active = false;
+    }
+}
+
+// H4 + M1: If larp re-calls SetGraphicsRootSignature (e.g. after SetDescriptorHeaps) without re-calling SetPipelineState,
+// it always re-pushes UserData (param 0). Re-push b13/space50 immediately whenever a tracked PSO is still bound!
+void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout, uint32_t layout_param, uint32_t, uint32_t, const void *) {
+    if (!cmd_list) return;
+    if ((stages & reshade::api::shader_stage::pixel) == static_cast<reshade::api::shader_stage>(0)) return;
+    auto *st = cmd_list->get_private_data<ActiveCmdPso>();
+    if (!st || !st->active) return;
+    if (st->layout_handle == layout.handle && layout_param != st->param_index) {
+        const RenoDXShaderData data = read_shader_data_lockfree();
+        cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, st->param_index, 0, 16, &data);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native RenoDX ReShade ImGui Overlay Tab
+// ---------------------------------------------------------------------------
+const char *colorspace_name(int cs) {
+    switch (cs) {
+        case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: return "HDR10 (ST.2084 PQ / BT.2020)";
+        case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:    return "scRGB (Linear FP16)";
+        case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:    return "SDR (Rec.709)";
+        default:                                         return "Unknown";
+    }
+}
+
+void apply_preset(Config &c, int preset_id) {
+    c.enabled = 1;
+    c.game_nits = 203.0f;
+    c.exposure = 1.0f;
+    c.highlights = 1.0f;
+    c.shadows = 1.0f;
+    c.contrast = 1.0f;
+    c.saturation = 1.0f;
+    c.highlight_saturation = 1.0f;
+    c.blowout = 0.0f;
+    c.flare = 0.0f;
+    c.hue_correction = 0.5f;
+    c.color_grade_strength = 1.0f;
+    switch (preset_id) {
+        case 0: // Reference (RenoDRT)
+            c.tone_map_type = 1;
+            c.vignette_strength = 0.0f;
+            break;
+        case 1: // ACES Filmic
+            c.tone_map_type = 2;
+            c.hue_correction = 0.6f;
+            c.vignette_strength = 0.0f;
+            break;
+        case 2: // DICE / Neutral
+            c.tone_map_type = 3;
+            c.hue_correction = 0.5f;
+            c.vignette_strength = 0.0f;
+            break;
+        case 3: // Vanilla+ (Native + No Vignette)
+            c.tone_map_type = 0;
+            c.vignette_strength = 0.0f;
+            break;
+        case 4: // Off / Vanilla
+            c.tone_map_type = 0;
+            c.vignette_strength = 1.0f;
+            break;
+    }
+}
+
+void draw_renodx_overlay(reshade::api::effect_runtime *) {
+    DisplayCaps caps{};
+    uint32_t sc_w = 0, sc_h = 0, rs_cs = 0;
+    int sc_fmt = 0, sc_cs = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_caps_mutex);
+        caps = g_last_caps;
+        sc_w = g_last_sc_width;
+        sc_h = g_last_sc_height;
+        sc_fmt = g_last_sc_format;
+        sc_cs = g_last_sc_colorspace;
+        rs_cs = g_last_rs_colorspace;
+    }
+
+    const uint32_t comp_psos = g_comp_pso_count.load(std::memory_order_relaxed);
+    const uint64_t comp_draws = g_comp_draw_count.load(std::memory_order_relaxed);
+    const uint32_t pq_psos = g_pq_pso_count.load(std::memory_order_relaxed);
+    const uint64_t pq_draws = g_pq_draw_count.load(std::memory_order_relaxed);
+
+    // Status Banner
+    ImGui::Text("RenoDX HDR (larp-hdr.addon64)");
+    ImGui::Separator();
+
+    if (sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+        ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f), "Output: %s (%ux%u, fmt=%d, ReShade cs=%u)",
+                           colorspace_name(sc_cs), sc_w, sc_h, sc_fmt, rs_cs);
+    } else {
+        ImGui::TextColored(ImVec4(1.00f, 0.70f, 0.25f, 1.0f), "Output: %s (%ux%u, fmt=%d)",
+                           colorspace_name(sc_cs), sc_w, sc_h, sc_fmt);
+    }
+
+    ImGui::Text("Display: min=%.4f nits | peak=%.0f nits | maxFF=%.0f nits | WinHDR=%s",
+                caps.min_nits, caps.max_nits, caps.max_ff_nits, caps.windows_hdr_active ? "ON" : "OFF");
+
+    if (comp_draws > 0) {
+        ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
+                           "Pre-UI Composite Hook (all 12 variants): ACTIVE (%u PSOs, %llu binds)",
+                           comp_psos, static_cast<unsigned long long>(comp_draws));
+    } else if (comp_psos > 0) {
+        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.30f, 1.0f),
+                           "Pre-UI Composite Hook: Loaded (%u PSOs, waiting for scene draw)", comp_psos);
+    } else {
+        ImGui::TextColored(ImVec4(1.00f, 0.55f, 0.35f, 1.0f),
+                           "Pre-UI Composite Hook: Not matched yet (loading)");
+    }
+
+    if (pq_draws > 0) {
+        ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
+                           "PQ Shoulder Bypass (6c948c6e): ACTIVE (%u PSO, %llu binds)",
+                           pq_psos, static_cast<unsigned long long>(pq_draws));
+    } else if (pq_psos > 0) {
+        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.30f, 1.0f),
+                           "PQ Shoulder Bypass: Loaded (%u PSO)", pq_psos);
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    bool live_changed = false;
+    bool save_ini = false;
+    Config cfg_copy{};
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+
+        // Presets
+        ImGui::Text("Presets:");
+        if (ImGui::Button("Reference (RenoDRT)")) { apply_preset(g_cfg, 0); live_changed = save_ini = true; }
+        ImGui::SameLine();
+        if (ImGui::Button("ACES Filmic")) { apply_preset(g_cfg, 1); live_changed = save_ini = true; }
+        ImGui::SameLine();
+        if (ImGui::Button("DICE Neutral")) { apply_preset(g_cfg, 2); live_changed = save_ini = true; }
+        ImGui::SameLine();
+        if (ImGui::Button("Vanilla+ (No Vignette)")) { apply_preset(g_cfg, 3); live_changed = save_ini = true; }
+        ImGui::SameLine();
+        if (ImGui::Button("Off (Vanilla)")) { apply_preset(g_cfg, 4); live_changed = save_ini = true; }
+
+        ImGui::Spacing();
+
+        bool master_on = (g_cfg.enabled != 0);
+        if (ImGui::Checkbox("Enable RenoDX Tone Mapping & Grading", &master_on)) {
+            g_cfg.enabled = master_on ? 1 : 0;
+            live_changed = save_ini = true;
+        }
+
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("Tone Mapping", ImGuiTreeNodeFlags_DefaultOpen)) {
+            static const char *kTmNames[] = {
+                "Vanilla (Native)",
+                "RenoDRT (Recommended)",
+                "ACES Filmic",
+                "DICE / Neutral",
+                "Reinhard"
+            };
+            if (ImGui::Combo("Tone Mapper", &g_cfg.tone_map_type, kTmNames, 5)) {
+                live_changed = save_ini = true;
+            }
+
+            float eff_min = 0.0f, eff_disp_max = 1000.0f, eff_ff = 250.0f;
+            resolve_effective_nits(g_cfg, caps, eff_min, eff_disp_max, eff_ff);
+            float peak_ui = (g_cfg.peak_nits > 0.0f) ? g_cfg.peak_nits : eff_disp_max;
+            if (ImGui::SliderFloat("Peak Brightness (nits)", &peak_ui, 200.0f, 4000.0f, "%.0f nits")) {
+                g_cfg.peak_nits = peak_ui;
+                live_changed = true;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            ImGui::SameLine();
+            if (ImGui::Button("Auto##peak")) {
+                g_cfg.peak_nits = 0.0f;
+                live_changed = save_ini = true;
+            }
+
+            if (ImGui::SliderFloat("Game Brightness / Paper White", &g_cfg.game_nits, 80.0f, 500.0f, "%.0f nits")) {
+                live_changed = true;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            float vig_pct = g_cfg.vignette_strength * 100.0f;
+            if (ImGui::SliderFloat("HDR Vignette Strength", &vig_pct, 0.0f, 100.0f, "%.0f%%")) {
+                g_cfg.vignette_strength = vig_pct * 0.01f;
+                live_changed = true;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Controls both pre-tonemap and post-tonemap Reinhard HDR vignettes.\n0%% removes edge darkening completely; 100%% is stock.");
+            }
+
+            float cg_pct = g_cfg.color_grade_strength * 100.0f;
+            if (ImGui::SliderFloat("Color Grade Strength (LUT)", &cg_pct, 0.0f, 100.0f, "%.0f%%")) {
+                g_cfg.color_grade_strength = cg_pct * 0.01f;
+                live_changed = true;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+        }
+
+        if (ImGui::CollapsingHeader("Color Grading", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (ImGui::SliderFloat("Exposure", &g_cfg.exposure, 0.0f, 2.0f, "%.2f")) live_changed = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            if (ImGui::SliderFloat("Highlights", &g_cfg.highlights, 0.0f, 2.0f, "%.2f")) live_changed = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            if (ImGui::SliderFloat("Shadows", &g_cfg.shadows, 0.0f, 2.0f, "%.2f")) live_changed = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            if (ImGui::SliderFloat("Contrast", &g_cfg.contrast, 0.0f, 2.0f, "%.2f")) live_changed = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            if (ImGui::SliderFloat("Saturation", &g_cfg.saturation, 0.0f, 2.0f, "%.2f")) live_changed = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            if (ImGui::SliderFloat("Highlight Saturation", &g_cfg.highlight_saturation, 0.0f, 2.0f, "%.2f")) live_changed = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            if (ImGui::SliderFloat("Blowout / Dechroma", &g_cfg.blowout, 0.0f, 1.0f, "%.2f")) live_changed = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            if (ImGui::SliderFloat("Hue Correction", &g_cfg.hue_correction, 0.0f, 1.0f, "%.2f")) live_changed = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            if (ImGui::SliderFloat("Black Floor / Flare Fix", &g_cfg.flare, 0.0f, 1.0f, "%.2f")) live_changed = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Smoothly lowers residual raised black floor toward true 0.0000 OLED black without hard shadow crushing.");
+            }
+
+            if (ImGui::Button("Reset Grading Sliders")) {
+                g_cfg.exposure = 1.0f;
+                g_cfg.highlights = 1.0f;
+                g_cfg.shadows = 1.0f;
+                g_cfg.contrast = 1.0f;
+                g_cfg.saturation = 1.0f;
+                g_cfg.highlight_saturation = 1.0f;
+                g_cfg.blowout = 0.0f;
+                g_cfg.flare = 0.0f;
+                g_cfg.hue_correction = 0.5f;
+                g_cfg.color_grade_strength = 1.0f;
+                live_changed = save_ini = true;
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Display & Swapchain (Restart to apply)")) {
+            static const char *kModeNames[] = {"Disabled", "Auto (Windows HDR)", "Force Enable"};
+            if (ImGui::Combo("HDR Unlock Mode", &g_cfg.mode, kModeNames, 3)) save_ini = true;
+
+            bool meta = (g_cfg.send_metadata != 0);
+            if (ImGui::Checkbox("Send Static HDR10 Metadata (off recommended on Win11)", &meta)) {
+                g_cfg.send_metadata = meta ? 1 : 0;
+                save_ini = true;
+            }
+
+            bool hook_on = (g_cfg.enable_tonemapper_hook != 0);
+            if (ImGui::Checkbox("Enable Pre-UI Tonemapper Shader Hook", &hook_on)) {
+                g_cfg.enable_tonemapper_hook = hook_on ? 1 : 0;
+                g_enable_tonemapper_hook.store(g_cfg.enable_tonemapper_hook, std::memory_order_relaxed);
+                save_ini = true;
+            }
+
+            if (ImGui::Button("Save to larp-hdr.ini")) {
+                save_ini = true;
+            }
+        }
+
+        if (live_changed || save_ini) {
+            cfg_copy = g_cfg;
+        }
+    }
+
+    // M6: Publish lock-free snapshot and perform INI disk I/O outside g_cfg_mutex
+    if (live_changed) {
+        publish_shader_data_from(cfg_copy, caps);
+    }
+    if (save_ini) {
+        save_config_to_ini(cfg_copy);
+    }
+}
+
+} // namespace
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
+    switch (reason) {
+        case DLL_PROCESS_ATTACH:
+            if (!reshade::register_addon(hinst)) return FALSE;
+            load_config();
+            log_info("Loaded larp-hdr RenoDX (mode=%d, tm_hook=%d, tm_type=%d)",
+                     g_cfg.mode, g_cfg.enable_tonemapper_hook, g_cfg.tone_map_type);
+            install_larp_hdr_hook();
+            reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
+            reshade::register_event<reshade::addon_event::create_pipeline_layout>(on_create_pipeline_layout);
+            reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
+            reshade::register_event<reshade::addon_event::destroy_pipeline_layout>(on_destroy_pipeline_layout);
+            reshade::register_event<reshade::addon_event::create_pipeline>(on_create_pipeline);
+            reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
+            reshade::register_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
+            reshade::register_event<reshade::addon_event::init_command_list>(on_init_command_list);
+            reshade::register_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
+            reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+            reshade::register_event<reshade::addon_event::push_constants>(on_push_constants);
+            reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+            reshade::register_overlay("Larp HDR", draw_renodx_overlay);
+            reshade::register_overlay(nullptr, draw_renodx_overlay);
+            break;
+        case DLL_PROCESS_DETACH:
+            reshade::unregister_overlay("Larp HDR", draw_renodx_overlay);
+            reshade::unregister_overlay(nullptr, draw_renodx_overlay);
+            reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+            reshade::unregister_event<reshade::addon_event::push_constants>(on_push_constants);
+            reshade::unregister_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+            reshade::unregister_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
+            reshade::unregister_event<reshade::addon_event::init_command_list>(on_init_command_list);
+            reshade::unregister_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
+            reshade::unregister_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
+            reshade::unregister_event<reshade::addon_event::create_pipeline>(on_create_pipeline);
+            reshade::unregister_event<reshade::addon_event::destroy_pipeline_layout>(on_destroy_pipeline_layout);
+            reshade::unregister_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
+            reshade::unregister_event<reshade::addon_event::create_pipeline_layout>(on_create_pipeline_layout);
+            reshade::unregister_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
+            remove_larp_hdr_hook();
+            reshade::unregister_addon(hinst);
+            break;
+    }
+    return TRUE;
+}

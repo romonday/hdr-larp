@@ -1,0 +1,124 @@
+# hdr-larp
+
+A **ReShade 6.8+** add-on (`larp-hdr.addon64`) that unlocks and fixes native **HDR10 / scRGB** rendering for **`larp`** and **`larp`-based forks** (including `larp-dilih` and other D3D12 forks).
+
+> **Note:** No ReShade binaries (`dxgi.dll`) or third-party shader packs are bundled in this repository or its releases. Please download **ReShade 6.8.0 (with full add-on support)** directly from [reshade.me](https://reshade.me/).
+
+---
+
+## Features
+
+- **Native HDR10 / scRGB Unlock (Cross-Fork):** Dynamically locates `larp`'s `XDisplayTryEnableHdrMode` vtable via constant Xbox GDK GUIDs — no custom `larp.exe` fork required. Reports accurate Windows HDR display capabilities (preserving `0.0000` nits for OLEDs) and automatically steps aside if the host fork already enables HDR natively (`LARP_HDR=1`).
+- **ReShade HDR10 Overlay & Analysis Fix:** Configures `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` (HDR10) or `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` (scRGB) and updates ReShade's internal swapchain color space state before runtime initialization, preventing pure-black ReShade menus and enabling accurate HDR10 analysis tools.
+- **Lock-Free Pre-UI Linear AP1 Tone Mapper (All 12 `PS_Composite*` Variants):** Injects a LUT2-anchored HDR tone mapper and color grading pass into all 12 post-process composite variants (`Plain`, `DM`, `NMB`, `NMBDM`, `Noise`, `MaskedLUTs`) via `register(b13, space50)` push constants **before** UI compositing so HUD/menus stay untouched. Uses exact hash tables across multiple `larp` builds plus a universal DXBC `ISG1`/`OSG1` signature fallback for other forks.
+- **Final PQ Display Shoulder Bypass (`6c948c6e56430fb7`):** Bypasses the downstream post-UI Reinhard highlight shoulder when modded tone mapping is active, eliminating double-tonemapping and the ~761-nit ceiling so highlights cleanly scale to your display's true peak brightness (200–4000 nits).
+- **Live ReShade Overlay Tab (`Home` -> `Larp HDR`):**
+  - **Presets:** `Reference (RenoDRT)`, `ACES Filmic`, `DICE Neutral`, `Vanilla+ (No Vignette)`, `Off (Vanilla)`
+  - **Tone Mappers:** `Vanilla (Native)`, `RenoDRT (Recommended)`, `ACES Filmic`, `DICE / Neutral`, `Reinhard`
+  - **HDR Vignette Strength:** Scales or completely disables the HDR vignette (default `0%` in Reference preset)
+  - **Black Floor / Flare Fix:** Smoothly lowers raised log-toe blacks toward true `0.0000` OLED black without hard shadow crushing
+  - **Full Grading Controls:** Peak Brightness, Paper White, Color Grade (LUT) Strength, Exposure, Highlights, Shadows, Contrast, Saturation, Highlight Saturation, Blowout/Dechroma, Hue Correction (auto-saved to `larp-hdr.ini`)
+
+---
+
+## Requirements
+
+- **Windows 10 / 11** with **Windows HDR enabled** (`Win + Alt + B`)
+  - Running the official **Windows HDR Calibration** app from the Microsoft Store is strongly recommended so Windows reports accurate peak/minimum nits to `larp` and `hdr-larp`.
+- **DirectX 12** backend on `larp` or any D3D12 `larp`-based fork
+- **ReShade 6.8.0 (or newer) with Full Add-on Support** from [reshade.me](https://reshade.me/)
+
+---
+
+## Installation & ReShade 6.8.0 Setup Guide
+
+### Step 1: Download & Install ReShade 6.8.0 (Full Add-on Support)
+1. Go to [reshade.me](https://reshade.me/) and download **ReShade 6.8.0 with full add-on support** (`ReShade_Setup_6.8.0_Addon.exe`).
+   > **Important:** You **must** choose the **"with full add-on support"** download — the standard ReShade build disables add-ons and will not load `larp-hdr.addon64`.
+2. Run `ReShade_Setup_6.8.0_Addon.exe`.
+3. Click **Browse** and select `larp.exe` inside your `larp` (or fork's) `bin\` folder (for example, `...\larp\bin\larp.exe`).
+4. Select **DirectX 10/11/12** as the rendering API.
+5. *(Optional)* On the effect packages screen, you can check **[Lilium's HDR Shaders](https://github.com/EndlesslyFlowering/ReShade_HDR_shaders)** (`EndlesslyFlowering/ReShade_HDR_shaders`) if you want an HDR10 nit waveform / gamut analyzer overlay. Otherwise, click **Skip** / **Next** to finish.
+6. Confirm that `dxgi.dll` now exists in your `bin\` folder next to `larp.exe`.
+
+### Step 2: Install `hdr-larp`
+1. Download the latest release zip (or `larp-hdr.addon64` + `ReShade.ini`) from the [**Releases**](https://github.com/sov87/hdr-larp/releases) page.
+2. Copy `larp-hdr.addon64` into your `bin\` folder — **next to `larp.exe` and `dxgi.dll`**.
+3. Copy the included starter [`ReShade.ini`](ReShade.ini) into your `bin\` folder (or merge the following sections into your existing `ReShade.ini`):
+   ```ini
+   [ADDON]
+   AddonPath=.
+   DisabledAddons=generic_depth@ReShade,effect_runtime_sync@ReShade
+
+   [STYLE]
+   HdrOverlayBrightness=203.000000
+   HdrOverlayOverwriteColorSpaceTo=0
+   ```
+   > **Why disable `generic_depth` and `effect_runtime_sync`?** Disabling those two built-in ReShade add-ons avoids unnecessary per-draw tracking overhead across `larp`'s large pipeline count.
+
+### Step 3: Fork-Specific Notes
+- **Forks with native `LARP_HDR=1` (e.g., `larp-dilih`):** You can keep `LARP_HDR=1` enabled — `larp-hdr.addon64` detects native HDR automatically, steps aside for the HDR mode toggle, preserves true `0.0000` OLED black, and still injects the pre-UI tone mapper, PQ shoulder bypass, and ReShade HDR10 overlay fix.
+- **Forks without native HDR (or with stuttering native HDR):** Leave the fork's native HDR option **off** and let `larp-hdr.addon64` unlock native HDR10/scRGB presentation directly.
+
+### Step 4: First Launch & In-Game Calibration
+1. Make sure **Windows HDR is ON** (`Win + Alt + B`) before launching `larp.exe`.
+2. Launch `larp.exe` and enable **HDR** in the title's Display settings.
+3. Press **`Home`** to open the ReShade overlay and switch to the **`Larp HDR`** tab (also accessible under the **Add-ons** tab).
+4. Verify the status lines at the top of the `Larp HDR` panel show green:
+   - `Output: HDR10 (ST.2084 PQ / BT.2020)` (or `scRGB (Linear FP16)`)
+   - `Pre-UI Composite Hook (all 12 variants): ACTIVE`
+   - `PQ Shoulder Bypass (6c948c6e): ACTIVE`
+5. Pick a preset or tune to your display:
+   - **Recommended starting point:** `Reference (RenoDRT)` preset, **Peak Brightness** on `Auto` (or set manually to your display's measured peak nits), **Paper White** at `203 nits` (adjust to taste between `150–300 nits`), **HDR Vignette Strength** at `0%`.
+   - **OLED users:** If dark scenes appear slightly lifted, adjust **Black Floor / Flare Fix** (`0.05–0.20`) for smooth true-black rolloff without hard shadow clipping.
+   - All changes apply live and save automatically to `larp-hdr.ini`.
+
+---
+
+## Troubleshooting
+
+- **First launch after installing/updating takes longer to compile shaders:** `larp` compiles thousands of D3D12 pipelines when the GPU driver shader cache is cold. On NVIDIA GPUs, open **NVIDIA Control Panel -> Manage 3D Settings -> Shader Cache Size** and set it to **Unlimited** (or **100 GB**) so cached pipelines are not evicted between runs.
+- **ReShade menu does not open or `Larp HDR` tab is missing:** Double-check that you installed **ReShade 6.8.0 with Full Add-on Support** (not the standard build), that `larp-hdr.addon64` is in the same `bin\` folder as `dxgi.dll`, and that `AddonPath=.` is set in `ReShade.ini`.
+- **ReShade menu is pure black or washed out in HDR:** Verify `larp-hdr.addon64` is listed as loaded in `ReShade.log` and `HdrOverlayBrightness=203.000000` is set in `ReShade.ini`.
+- **Want to compare against stock HDR:** Click the **`Off (Vanilla)`** preset in the `Larp HDR` tab (instant live toggle, no restart required).
+
+---
+
+## Building from Source (`src/`)
+
+### Requirements
+- **Visual Studio 2022** (MSVC x64 C++20)
+- *(Only if modifying the HLSL shaders)* **Windows 10/11 SDK** (`dxc.exe`) + **Python 3**
+
+### Compile `larp-hdr.addon64`
+```bat
+cd src
+build.cmd
+```
+This outputs `src\larp-hdr.addon64` with `/DEBUG:NONE` and zero external runtime dependencies beyond Windows `dxgi.dll` / `user32.dll`.
+
+### Recompile Embedded Shader Bytecode (`src/renodx_ps_dxil.h`)
+If you edit the HLSL tone-mapping code in `src\build_renodx_shader.py`:
+```bat
+cd src
+python build_renodx_shader.py
+build.cmd
+```
+`build_renodx_shader.py` automatically locates `dxc.exe` from `PATH` or installed Windows Kits (or set `DXC=path\to\dxc.exe`).
+
+---
+
+## Credits & Acknowledgments
+
+- **[ReShade](https://github.com/crosire/reshade)** by Patrick Mours (`crosire`) — ReShade 6.8.0 Add-on API (BSD 3-Clause)
+- **[Dear ImGui](https://github.com/ocornut/imgui)** by Omar Cornut (`ocornut`) — Overlay UI headers (MIT)
+- **[RenoDX](https://github.com/clshortfuse/renodx)** by Carlos Lopez (`clshortfuse`) & contributors — RenoDX / RenoDRT HDR tone-mapping methodology and calibration design (MIT)
+- **`larp` & [DropItLikeItsHot (`larp-dilih`)](https://github.com/RicerBoy/DropItLikeItsHot)** contributors — `larp` runtime, native HDR groundwork, and `7c649c422f6208e4.pixel.hlsl` replacement shader base (GPL-3.0-or-later)
+- **[Lilium's HDR Shaders](https://github.com/EndlesslyFlowering/ReShade_HDR_shaders)** by Lilium (`EndlesslyFlowering`) — recommended optional HDR analysis tool (linked only; not bundled)
+
+---
+
+## License
+
+Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [`LICENSE`](LICENSE).  
+Full third-party license texts and attributions are provided in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).

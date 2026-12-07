@@ -1,0 +1,25 @@
+# Build artifacts
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.addon64
+*.dll
+*.exe
+
+# Compiled intermediate shaders
+*.dxil
+*.cso
+
+# Runtime logs & user configs
+*.log
+larp-hdr.ini
+ReShadePreset.ini
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Archives
+*.zip
