@@ -134,12 +134,25 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_blowout;              // Highlight desaturation / blowout (0.0..1.0)
     float rdx_flare;                // Smooth black-floor / flare fix (0.0..1.0)
     float rdx_hue_correction;       // Hue preservation toward reference (0.0..1.0)
-    float rdx_color_grade_strength; // Color grading 3D LUT strength (0.0..1.0)
+    float rdx_color_grade_strength; // 3D LUT color grade strength (0.0..1.0)
     float rdx_vignette_strength;    // HDR vignette strength (0.0=removed, 1.0=vanilla)
     float rdx_flags;                // > 0.5 = active
 };
 
 static const float3 RDX_AP1_LUMA = float3(0.272228718f, 0.674081683f, 0.0536895208f);
+
+// Safe raw-buffer byte offset matching larp-shader's unsigned wrap guard + 2^31-64 clamp
+uint rdx_safe_raw_off(uint base_off, uint field_off)
+{
+    uint sum = base_off + field_off;
+    return min((sum < base_off) ? field_off : sum, 2147483584u);
+}
+
+// Legacy multiply (0 * Inf = 0, matching console v_mul_legacy_f32 for reverse-Z sky depth = +Inf)
+float rdx_mul_legacy(float a, float b)
+{
+    return (a == 0.0f || b == 0.0f) ? 0.0f : (a * b);
+}
 
 float rdx_luma(float3 c)
 {
@@ -698,8 +711,10 @@ void frag_main()
         _1372 = asuint(mad(_94, _1356, _1161));
     }
     uint _1377 = _9.Load(((_515 + 128u) >> 5u) << 2u);
-    uint _1378 = min(_1377, 999999u);
-    float _1392 = asfloat(heap_bab(_1378).Load(_10.Load(min(_1377, 2097151u) << 2u)));   // byte 0 + the view's shift (0x50c)
+    bool rdx_a128_hi = (_1377 >> 31u) != 0u;
+    uint _1378 = min(rdx_a128_hi ? 606783u : _1377, 999999u);
+    uint rdx_a128_off = min(rdx_a128_hi ? (_1377 << 4u) : _10.Load(min(_1377, 2097151u) << 2u), 2147483584u);
+    float _1392 = asfloat(heap_bab(_1378).Load(rdx_a128_off));
     float _1393 = asfloat(_1372);
     precise float _96 = _1392 * _1393;
     bool _1394 = _1392 == 0.0f;
@@ -917,7 +932,10 @@ void frag_main()
     }
     // The dword at byte 0x5f0 of the buffer at table A +0xc0, plus its view's shift (console 0xb00, 0x155c),
     // and with it the layer of the 2-D array at A +0x2a0 both reads take (0xb48, 0x1578): once.
-    uint _2673 = heap_bab(min(_2561, 999999u)).Load(1520u + _10.Load(min(_2561, 2097151u) << 2u)) & 31u;
+    bool rdx_a192_hi = (_2561 >> 31u) != 0u;
+    uint rdx_a192_slot = min(rdx_a192_hi ? 606783u : _2561, 999999u);
+    uint rdx_a192_base = rdx_a192_hi ? (_2561 << 4u) : _10.Load(min(_2561, 2097151u) << 2u);
+    uint _2673 = heap_bab(rdx_a192_slot).Load(rdx_safe_raw_off(rdx_a192_base, 1520u)) & 31u;
     uint _3412;
     uint _3413;
     uint _3414;
@@ -1222,7 +1240,8 @@ void frag_main()
         precise float _203 = 0.00310505204834043979644775390625f + asfloat(_3086);
         uint _3095 = (((_499 + 96u) >> 5u) << 2u);
         uint _3100 = _9.Load(_3095);
-        uint _3101 = min(_3100, 999999u);
+        bool rdx_b96_hi = (_3100 >> 31u) != 0u;
+        uint _3101 = min(rdx_b96_hi ? 606783u : _3100, 999999u);
         float4 _3131 = heap_tex3d(min(_9.Load(((_499 + 576u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(0.069264076650142669677734375f, log2(_201), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_203), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_202), 0.5922052860260009765625f)), 0.0f);
         float _3132 = _3131.x;
         float _3134 = _3131.y;
@@ -1230,8 +1249,8 @@ void frag_main()
         uint _3358;
         uint _3359;
         uint _3360;
-        uint _3207 = _10.Load(min(_3100, 2097151u) << 2u);
-        if (int(heap_bab(_3101).Load(_3207)) < int(1u))
+        uint _3207 = rdx_b96_hi ? (_3100 << 4u) : _10.Load(min(_3100, 2097151u) << 2u);
+        if (int(heap_bab(_3101).Load(min(_3207, 2147483584u))) < int(1u))
         {
             _3358 = asuint(_3132);
             _3359 = asuint(_3134);
@@ -1240,19 +1259,19 @@ void frag_main()
         else
         {
             float4 _3189 = heap_tex3d(min(_9.Load(((_499 + 768u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(0.96969699859619140625f, _3132, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3134, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3136, 0.01515151560306549072265625f)), 0.0f);
-            float _3223 = asfloat(heap_bab(_3101).Load(20u + _3207));
-            float _3231 = asfloat(heap_bab(_3101).Load(24u + _3207));
-            float _3263 = asfloat(heap_bab(_3101).Load(40u + _3207));
-            float _3271 = asfloat(heap_bab(_3101).Load(44u + _3207));
-            precise float _204 = _748 - asfloat(heap_bab(_3101).Load(16u + _3207));
+            float _3223 = asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 20u)));
+            float _3231 = asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 24u)));
+            float _3263 = asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 40u)));
+            float _3271 = asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 44u)));
+            precise float _204 = _748 - asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 16u)));
             precise float _205 = _748 - _3231;
             precise float _206 = _204 * _3223;
-            precise float _207 = (-0.0f) - asfloat(heap_bab(_3101).Load(28u + _3207));
+            precise float _207 = (-0.0f) - asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 28u)));
             precise float _208 = _207 * _205;
             precise float _209 = (((_207 == 0.0f) || (_205 == 0.0f)) ? 0.0f : _208) + 1.0f;
-            precise float _210 = asfloat((_3231 > _748) ? asuint(saturate(((_204 == 0.0f) || (_3223 == 0.0f)) ? 0.0f : _206)) : asuint(saturate(_209))) + asfloat(heap_bab(_3101).Load(32u + _3207));
+            precise float _210 = asfloat((_3231 > _748) ? asuint(saturate(((_204 == 0.0f) || (_3223 == 0.0f)) ? 0.0f : _206)) : asuint(saturate(_209))) + asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 32u)));
             float _3304 = saturate(_210);
-            precise float _211 = _748 - asfloat(heap_bab(_3101).Load(36u + _3207));
+            precise float _211 = _748 - asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 36u)));
             precise float _212 = _211 * _3263;
             precise float _213 = _3189.y - _3134;
             precise float _214 = _3189.x - _3132;
@@ -1263,11 +1282,11 @@ void frag_main()
             float4 _3316 = heap_tex2d(min(_9.Load(((_499 + 1120u) >> 5u) << 2u), 999999u)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
             float _3318 = _3316.y;
             precise float _216 = _748 - _3271;
-            precise float _217 = (-0.0f) - asfloat(heap_bab(_3101).Load(48u + _3207));
+            precise float _217 = (-0.0f) - asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 48u)));
             precise float _218 = _217 * _216;
             precise float _219 = (((_217 == 0.0f) || (_216 == 0.0f)) ? 0.0f : _218) + 1.0f;
             float4 _3331 = heap_tex3d(min(_9.Load(((_499 + 192u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(0.96969699859619140625f, _3312, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3311, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3313, 0.01515151560306549072265625f)), 0.0f);
-            precise float _220 = asfloat((_3271 > _748) ? asuint(saturate(((_211 == 0.0f) || (_3263 == 0.0f)) ? 0.0f : _212)) : asuint(saturate(_219))) + asfloat(heap_bab(_3101).Load(52u + _3207));
+            precise float _220 = asfloat((_3271 > _748) ? asuint(saturate(((_211 == 0.0f) || (_3263 == 0.0f)) ? 0.0f : _212)) : asuint(saturate(_219))) + asfloat(heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 52u)));
             float _3337 = saturate(_220);
             precise float _221 = 0.715200006961822509765625f * _3318;
             precise float _222 = _3331.y - _3311;
@@ -1316,7 +1335,7 @@ void frag_main()
             {
                 // PS_Composite HDR output is always direct linear AP1 nits (1.0 = 1.0 cd/m^2,
                 // verified by 6c948c6e PQ encode multiplying by 1e-4). Using exact 1.0 avoids any
-                // discontinuous scale jump if LUT2 darkens during fades or menu overlays.
+                // discontinuous scale jump if LUT2 darkens during fades or overlays.
                 const float rdx_units_per_nit = 1.0f;
 
                 // Clamp effective paper white <= target peak so GameNits > PeakNits cannot exceed PeakNits (M1)
@@ -1342,11 +1361,11 @@ void frag_main()
                 else
                 {
                     // LUT2-anchored RenoDX HDR Upgrade:
-                    // Preserve 100% of the pipeline's LUT1+LUT2 chromaticity, dynamic LUT2 transitions,
+                    // Preserve 100% of the game's LUT1+LUT2 chromaticity, dynamic LUT transitions,
                     // menu grading, and ACES highlight desaturation (rdx_vanilla), while smoothly
                     // un-compressing LUT2's highlight shoulder above y_van > 0.5 using pre-LUT2 linear
                     // scene energy so RenoDRT/ACES/DICE/Reinhard can scale peaks cleanly up to true
-                    // rdx_peak_nits (200-4000 nits) with zero transition or menu color artifacts.
+                    // rdx_peak_nits (200-4000 nits) with clean dynamic transitions.
                     float3 rdx_ungraded = rdx_sanitize(float3(asfloat(_3087), asfloat(_3086), asfloat(_3088)));
                     float3 rdx_pre_lut2 = rdx_sanitize(float3(0.18f * exp2(_232), 0.18f * exp2(_233), 0.18f * exp2(_234)) - 0.00310505204834044f);
 
@@ -1361,14 +1380,28 @@ void frag_main()
                         rdx_y_lin = lerp(rdx_y_gr, rdx_y_ug, smoothstep(16.0f, 48.0f, rdx_y_ug));
                     }
 
-                    // Un-compress LUT2's highlight shoulder ONLY where LUT2 output is actually bright
-                    // (y_van > 0.5), never on shadows, midtones, fades, or darkened menu pixels.
+                    // Probe LUT2's actual neutral diffuse-white scale (at scene 1.0) and ceiling peak
+                    // on the current frame (2 constant texel fetches = L1 cache hit across all pixels).
+                    float rdx_uv_w1 = mad(_3374, 0.59508669376373291015625f, _3376);
+                    float rdx_lut_w1 = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(rdx_uv_w1, rdx_uv_w1, rdx_uv_w1), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+                    float rdx_lut_peak = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(1.0f, 1.0f, 1.0f), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+
+                    // Exposure-match pre-LUT2 linear luminance to LUT2's exact 1.0 diffuse-white output
+                    // so we never apply a +1 EV blow-out on mid-bright surfaces or transition flashes.
+                    float rdx_y_lin_matched = rdx_y_lin * clamp(rdx_lut_w1, 0.1f, 1.5f);
+
+                    // Un-compress ONLY LUT2's upper highlight ceiling (> 65% of LUT2's own peak,
+                    // e.g. > ~500 nits on an 800-nit display) so normal sunlit surfaces, dynamic LUT2
+                    // transitions, and menu grading stay 100% intact while true speculars scale to peak.
+                    float rdx_sh_lo = max(rdx_lut_peak * 0.65f, 1.5f);
+                    float rdx_sh_hi = max(rdx_lut_peak * 0.95f, rdx_sh_lo + 0.15f);
+                    float rdx_max_uncomp = clamp(max(rdx_peak_ratio / max(rdx_lut_peak, 1.0f) * 1.5f, 4.0f), 4.0f, 16.0f);
                     float3 rdx_graded_hdr = rdx_vanilla;
-                    if (rdx_y_van > 0.5f && rdx_y_lin > rdx_y_van)
+                    if (rdx_lut_peak > 1.5f && rdx_y_van > rdx_sh_lo && rdx_y_lin_matched > rdx_y_van)
                     {
-                        float rdx_uncomp_w = smoothstep(0.5f, 1.5f, rdx_y_van);
-                        float rdx_y_restored = lerp(rdx_y_van, rdx_y_lin, rdx_uncomp_w);
-                        rdx_graded_hdr = rdx_vanilla * min(rdx_y_restored / rdx_y_van, 16.0f);
+                        float rdx_uncomp_w = smoothstep(rdx_sh_lo, rdx_sh_hi, rdx_y_van);
+                        float rdx_y_restored = lerp(rdx_y_van, rdx_y_lin_matched, rdx_uncomp_w);
+                        rdx_graded_hdr = rdx_vanilla * min(rdx_y_restored / rdx_y_van, rdx_max_uncomp);
                     }
 
                     float3 rdx_scene = lerp(rdx_ungraded, rdx_graded_hdr, saturate(rdx_color_grade_strength));

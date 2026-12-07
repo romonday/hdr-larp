@@ -36,6 +36,12 @@ float safe_pow(float x, float e)
     return (x > 0.0f) ? pow(x, e) : 0.0f;
 }
 
+uint safe_raw_off(uint base_off, uint field_off)
+{
+    uint sum = base_off + field_off;
+    return min((sum < base_off) ? field_off : sum, 2147483584u);
+}
+
 float sdr_srgb_encode(float x, float gamma, float off)
 {
     float a = off + 1.0f;
@@ -84,8 +90,8 @@ float4 main(PSInput input) : SV_Target0
     uint cb0_base = cb0_hi ? (cb0_w << 4u) : cb0_shift;
     ByteAddressBuffer cb0 = ResourceDescriptorHeap[cb0_slot];
 
-    uint xfer_mode = cb0.Load(min(cb0_base + 88u, 2147483584u));
-    uint do_d65    = cb0.Load(min(cb0_base + 92u, 2147483584u));
+    uint xfer_mode = cb0.Load(safe_raw_off(cb0_base, 88u));
+    uint do_d65    = cb0.Load(safe_raw_off(cb0_base, 92u));
 
     // 4. Bypass downstream Reinhard highlight shoulder (C2: 800 -> 760 nit cap) only in HDR modes (M2)
     //    when RenoDX tone mapping is active. UI peaks (~200-300 nits) are well below the 0.9*M knee.
@@ -118,15 +124,15 @@ float4 main(PSInput input) : SV_Target0
     }
 
     // 6. Output primaries matrix (cb0[0..32], e.g. XYZ D65 -> BT.2020)
-    float m00 = asfloat(cb0.Load(min(cb0_base +  0u, 2147483584u)));
-    float m01 = asfloat(cb0.Load(min(cb0_base +  4u, 2147483584u)));
-    float m02 = asfloat(cb0.Load(min(cb0_base +  8u, 2147483584u)));
-    float m10 = asfloat(cb0.Load(min(cb0_base + 12u, 2147483584u)));
-    float m11 = asfloat(cb0.Load(min(cb0_base + 16u, 2147483584u)));
-    float m12 = asfloat(cb0.Load(min(cb0_base + 20u, 2147483584u)));
-    float m20 = asfloat(cb0.Load(min(cb0_base + 24u, 2147483584u)));
-    float m21 = asfloat(cb0.Load(min(cb0_base + 28u, 2147483584u)));
-    float m22 = asfloat(cb0.Load(min(cb0_base + 32u, 2147483584u)));
+    float m00 = asfloat(cb0.Load(safe_raw_off(cb0_base,  0u)));
+    float m01 = asfloat(cb0.Load(safe_raw_off(cb0_base,  4u)));
+    float m02 = asfloat(cb0.Load(safe_raw_off(cb0_base,  8u)));
+    float m10 = asfloat(cb0.Load(safe_raw_off(cb0_base, 12u)));
+    float m11 = asfloat(cb0.Load(safe_raw_off(cb0_base, 16u)));
+    float m12 = asfloat(cb0.Load(safe_raw_off(cb0_base, 20u)));
+    float m20 = asfloat(cb0.Load(safe_raw_off(cb0_base, 24u)));
+    float m21 = asfloat(cb0.Load(safe_raw_off(cb0_base, 28u)));
+    float m22 = asfloat(cb0.Load(safe_raw_off(cb0_base, 32u)));
 
     float3 out_rgb = float3(
         m00 * xyz.x + m01 * xyz.y + m02 * xyz.z,
@@ -157,17 +163,17 @@ float4 main(PSInput input) : SV_Target0
     else if (xfer_mode == 2u)
     {
         // scRGB linear FP16
-        float s00 = asfloat(cb0.Load(min(cb0_base + 36u, 2147483584u)));
-        float s01 = asfloat(cb0.Load(min(cb0_base + 40u, 2147483584u)));
-        float s02 = asfloat(cb0.Load(min(cb0_base + 44u, 2147483584u)));
-        float s10 = asfloat(cb0.Load(min(cb0_base + 48u, 2147483584u)));
-        float s11 = asfloat(cb0.Load(min(cb0_base + 52u, 2147483584u)));
-        float s12 = asfloat(cb0.Load(min(cb0_base + 56u, 2147483584u)));
-        float s20 = asfloat(cb0.Load(min(cb0_base + 60u, 2147483584u)));
-        float s21 = asfloat(cb0.Load(min(cb0_base + 64u, 2147483584u)));
-        float s22 = asfloat(cb0.Load(min(cb0_base + 68u, 2147483584u)));
-        float lo  = asfloat(cb0.Load(min(cb0_base + 72u, 2147483584u)));
-        float hi  = asfloat(cb0.Load(min(cb0_base + 76u, 2147483584u)));
+        float s00 = asfloat(cb0.Load(safe_raw_off(cb0_base, 36u)));
+        float s01 = asfloat(cb0.Load(safe_raw_off(cb0_base, 40u)));
+        float s02 = asfloat(cb0.Load(safe_raw_off(cb0_base, 44u)));
+        float s10 = asfloat(cb0.Load(safe_raw_off(cb0_base, 48u)));
+        float s11 = asfloat(cb0.Load(safe_raw_off(cb0_base, 52u)));
+        float s12 = asfloat(cb0.Load(safe_raw_off(cb0_base, 56u)));
+        float s20 = asfloat(cb0.Load(safe_raw_off(cb0_base, 60u)));
+        float s21 = asfloat(cb0.Load(safe_raw_off(cb0_base, 64u)));
+        float s22 = asfloat(cb0.Load(safe_raw_off(cb0_base, 68u)));
+        float lo  = asfloat(cb0.Load(safe_raw_off(cb0_base, 72u)));
+        float hi  = asfloat(cb0.Load(safe_raw_off(cb0_base, 76u)));
 
         float3 sc = max(mad(out_rgb, hi - lo, lo), 0.0f);
         float3 sc_xyz = float3(
@@ -185,8 +191,8 @@ float4 main(PSInput input) : SV_Target0
     else if (xfer_mode == 1u)
     {
         // sRGB
-        float gamma = asfloat(cb0.Load(min(cb0_base + 80u, 2147483584u)));
-        float off   = asfloat(cb0.Load(min(cb0_base + 84u, 2147483584u)));
+        float gamma = asfloat(cb0.Load(safe_raw_off(cb0_base, 80u)));
+        float off   = asfloat(cb0.Load(safe_raw_off(cb0_base, 84u)));
         float3 s = saturate(out_rgb);
         enc = float3(
             sdr_srgb_encode(s.r, gamma, off),
@@ -197,7 +203,7 @@ float4 main(PSInput input) : SV_Target0
     else if (xfer_mode == 0u)
     {
         // Pure gamma
-        float gamma = asfloat(cb0.Load(min(cb0_base + 80u, 2147483584u)));
+        float gamma = asfloat(cb0.Load(safe_raw_off(cb0_base, 80u)));
         float3 s = saturate(out_rgb);
         float inv_g = 1.0f / max(gamma, 1e-6f);
         enc = float3(safe_pow(s.r, inv_g), safe_pow(s.g, inv_g), safe_pow(s.b, inv_g));

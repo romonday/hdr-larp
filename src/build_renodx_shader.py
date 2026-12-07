@@ -60,12 +60,25 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_blowout;              // Highlight desaturation / blowout (0.0..1.0)
     float rdx_flare;                // Smooth black-floor / flare fix (0.0..1.0)
     float rdx_hue_correction;       // Hue preservation toward reference (0.0..1.0)
-    float rdx_color_grade_strength; // Color grading 3D LUT strength (0.0..1.0)
+    float rdx_color_grade_strength; // 3D LUT color grade strength (0.0..1.0)
     float rdx_vignette_strength;    // HDR vignette strength (0.0=removed, 1.0=vanilla)
     float rdx_flags;                // > 0.5 = active
 };
 
 static const float3 RDX_AP1_LUMA = float3(0.272228718f, 0.674081683f, 0.0536895208f);
+
+// Safe raw-buffer byte offset matching larp-shader's unsigned wrap guard + 2^31-64 clamp
+uint rdx_safe_raw_off(uint base_off, uint field_off)
+{
+    uint sum = base_off + field_off;
+    return min((sum < base_off) ? field_off : sum, 2147483584u);
+}
+
+// Legacy multiply (0 * Inf = 0, matching console v_mul_legacy_f32 for reverse-Z sky depth = +Inf)
+float rdx_mul_legacy(float a, float b)
+{
+    return (a == 0.0f || b == 0.0f) ? 0.0f : (a * b);
+}
 
 float rdx_luma(float3 c)
 {
@@ -366,6 +379,44 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         )
         src = src.replace(nmb_anchor, nmb_code, 1)
 
+    # 4b. Fix BYTES_IN_HEAP (bit 31 -> heap_view_slot 606783, byte offset word << 4) on all 3 raw buffer views:
+    # larp-gpu only suppresses BYTES_IN_HEAP for its own shader-replace/7c649c42 (Plain); all other 11 translated
+    # PS_Composite* variants (NMB, DM, NMBDM, Noise*, MaskedLUTs*) receive bit-31 heap-view descriptors for
+    # CPU-fed raw buffers (A+128 exposure, A+192 frame index, B+96 3D LUT blend CB).
+    anchor_a128 = """    uint _1377 = _9.Load(((_515 + 128u) >> 5u) << 2u);
+    uint _1378 = min(_1377, 999999u);
+    float _1392 = asfloat(heap_bab(_1378).Load(_10.Load(min(_1377, 2097151u) << 2u)));   // byte 0 + the view's shift (0x50c)"""
+    assert anchor_a128 in src, "anchor_a128 not found"
+    src = src.replace(
+        anchor_a128,
+        """    uint _1377 = _9.Load(((_515 + 128u) >> 5u) << 2u);
+    bool rdx_a128_hi = (_1377 >> 31u) != 0u;
+    uint _1378 = min(rdx_a128_hi ? 606783u : _1377, 999999u);
+    uint rdx_a128_off = min(rdx_a128_hi ? (_1377 << 4u) : _10.Load(min(_1377, 2097151u) << 2u), 2147483584u);
+    float _1392 = asfloat(heap_bab(_1378).Load(rdx_a128_off));""",
+        1,
+    )
+
+    anchor_a192 = "    uint _2673 = heap_bab(min(_2561, 999999u)).Load(1520u + _10.Load(min(_2561, 2097151u) << 2u)) & 31u;"
+    assert anchor_a192 in src, "anchor_a192 not found"
+    src = src.replace(
+        anchor_a192,
+        """    bool rdx_a192_hi = (_2561 >> 31u) != 0u;
+    uint rdx_a192_slot = min(rdx_a192_hi ? 606783u : _2561, 999999u);
+    uint rdx_a192_base = rdx_a192_hi ? (_2561 << 4u) : _10.Load(min(_2561, 2097151u) << 2u);
+    uint _2673 = heap_bab(rdx_a192_slot).Load(rdx_safe_raw_off(rdx_a192_base, 1520u)) & 31u;""",
+        1,
+    )
+
+    anchor_b96_slot = "        uint _3101 = min(_3100, 999999u);"
+    assert anchor_b96_slot in src, "anchor_b96_slot not found"
+    src = src.replace(
+        anchor_b96_slot,
+        """        bool rdx_b96_hi = (_3100 >> 31u) != 0u;
+        uint _3101 = min(rdx_b96_hi ? 606783u : _3100, 999999u);""",
+        1,
+    )
+
     # 5. Control pre-tonemap vignette (L653-668, CB4(608)) with rdx_vignette_strength (H3)
     anchor_vig1 = "        float _2324 = asfloat(_1336);"
     assert anchor_vig1 in src, "anchor_vig1 not found"
@@ -432,10 +483,8 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
             _3360 = asuint(mad(((_224 == 0.0f) || _3343) ? 0.0f : _227, _3341, _3313));
         }"""
         assert anchor_mlut in src, "anchor_mlut not found"
-        replacement_mlut = """        bool rdx_ml_hi = (_3100 >> 31u) != 0u;
-        uint rdx_ml_slot = min(rdx_ml_hi ? 606783u : _3100, 999999u);
-        uint _3207 = rdx_ml_hi ? (_3100 << 4u) : _10.Load(min(_3100, 2097151u) << 2u);
-        ByteAddressBuffer rdx_ml_cb = heap_bab(rdx_ml_slot);
+        replacement_mlut = """        uint _3207 = rdx_b96_hi ? (_3100 << 4u) : _10.Load(min(_3100, 2097151u) << 2u);
+        ByteAddressBuffer rdx_ml_cb = heap_bab(_3101);
         if (int(rdx_ml_cb.Load(min(_3207, 2147483584u))) < int(1u))
         {
             _3358 = asuint(_3132);
@@ -445,7 +494,7 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         else
         {
             float3 ml_c = float3(_3132, _3134, _3136);
-            float ml_gain = asfloat(rdx_ml_cb.Load(min(4u + _3207, 2147483584u)));
+            float ml_gain = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 4u)));
             float3 ml_luma_rgb = heap_tex2d(min(_9.Load(((_499 + 224u) >> 5u) << 2u), 999999u)).Sample(_13, """ + ml_uv + """).xyz;
             float ml_luma = mad(0.072200000286102294921875f, ml_luma_rgb.z, mad(0.2125999927520751953125f, ml_luma_rgb.x, 0.715200006961822509765625f * ml_luma_rgb.y));
             float4 ml_m03 = saturate(ml_gain * heap_tex2d(min(_9.Load(((_499 + 352u) >> 5u) << 2u), 999999u)).Sample(_12, """ + ml_uv + """));
@@ -455,46 +504,70 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
             [unroll]
             for (uint ml_i = 0u; ml_i < 6u; ++ml_i)
             {
-                float ml_w = ml_luma * ml_masks[ml_i];
+                float ml_w = rdx_mul_legacy(ml_luma, ml_masks[ml_i]);
                 if (ml_w != 0.0f)
                 {
                     float3 ml_s = heap_tex3d(min(_9.Load(((_499 + ml_lut_offs[ml_i]) >> 5u) << 2u), 999999u)).SampleLevel(_13, mad(0.96969699859619140625f, ml_c, 0.01515151560306549072265625f), 0.0f).xyz;
                     uint ml_cb_o = 56u + ml_i * 20u;
-                    float z0 = asfloat(rdx_ml_cb.Load(min(ml_cb_o + 0u + _3207, 2147483584u)));
-                    float s0 = asfloat(rdx_ml_cb.Load(min(ml_cb_o + 4u + _3207, 2147483584u)));
-                    float z1 = asfloat(rdx_ml_cb.Load(min(ml_cb_o + 8u + _3207, 2147483584u)));
-                    float s1 = asfloat(rdx_ml_cb.Load(min(ml_cb_o + 12u + _3207, 2147483584u)));
-                    float b0 = asfloat(rdx_ml_cb.Load(min(ml_cb_o + 16u + _3207, 2147483584u)));
-                    float dw = saturate(((z1 > _748) ? saturate((_748 - z0) * s0) : saturate(1.0f - s1 * (_748 - z1))) + b0);
-                    ml_c = mad((ml_s - ml_c) * ml_w, dw, ml_c);
+                    float z0 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, ml_cb_o + 0u)));
+                    float s0 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, ml_cb_o + 4u)));
+                    float z1 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, ml_cb_o + 8u)));
+                    float s1 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, ml_cb_o + 12u)));
+                    float b0 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, ml_cb_o + 16u)));
+                    float dw = saturate(((z1 > _748) ? saturate(rdx_mul_legacy(_748 - z0, s0)) : saturate(rdx_mul_legacy(-s1, _748 - z1) + 1.0f)) + b0);
+                    float3 ml_d = ml_s - ml_c;
+                    ml_c = mad(float3(rdx_mul_legacy(ml_d.x, ml_w), rdx_mul_legacy(ml_d.y, ml_w), rdx_mul_legacy(ml_d.z, ml_w)), dw, ml_c);
                 }
             }
             float ml_rem = saturate(1.0f - (ml_m03.x + ml_m03.y + ml_m03.z + ml_m03.w + ml_m45.x + ml_m45.y));
             float3 ml_base768 = heap_tex3d(min(_9.Load(((_499 + 768u) >> 5u) << 2u), 999999u)).SampleLevel(_13, mad(0.96969699859619140625f, ml_c, 0.01515151560306549072265625f), 0.0f).xyz;
-            float z768_0 = asfloat(rdx_ml_cb.Load(min(16u + _3207, 2147483584u)));
-            float s768_0 = asfloat(rdx_ml_cb.Load(min(20u + _3207, 2147483584u)));
-            float z768_1 = asfloat(rdx_ml_cb.Load(min(24u + _3207, 2147483584u)));
-            float s768_1 = asfloat(rdx_ml_cb.Load(min(28u + _3207, 2147483584u)));
-            float b768   = asfloat(rdx_ml_cb.Load(min(32u + _3207, 2147483584u)));
-            float dw768  = saturate(((z768_1 > _748) ? saturate((_748 - z768_0) * s768_0) : saturate(1.0f - s768_1 * (_748 - z768_1))) + b768);
+            float z768_0 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 16u)));
+            float s768_0 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 20u)));
+            float z768_1 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 24u)));
+            float s768_1 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 28u)));
+            float b768   = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 32u)));
+            float dw768  = saturate(((z768_1 > _748) ? saturate(rdx_mul_legacy(_748 - z768_0, s768_0)) : saturate(rdx_mul_legacy(-s768_1, _748 - z768_1) + 1.0f)) + b768);
             ml_c = mad(ml_base768 - ml_c, dw768, ml_c);
 
             float4 _3316 = heap_tex2d(min(_9.Load(((_499 + 1120u) >> 5u) << 2u), 999999u)).Sample(_13, """ + ml_uv + """);
-            float ml_1120_luma = mad(0.072200000286102294921875f, _3316.z, mad(0.2125999927520751953125f, _3316.x, 0.715200006961822509765625f * _3316.y));
+            float ml_1120_luma = mad(0.072200000286102294921875f, _3316.z, mad(0.2125999927520751953125f, _3316.x, rdx_mul_legacy(0.715200006961822509765625f, _3316.y)));
             float3 ml_base192 = heap_tex3d(min(_9.Load(((_499 + 192u) >> 5u) << 2u), 999999u)).SampleLevel(_13, mad(0.96969699859619140625f, ml_c, 0.01515151560306549072265625f), 0.0f).xyz;
-            float z192_0 = asfloat(rdx_ml_cb.Load(min(36u + _3207, 2147483584u)));
-            float s192_0 = asfloat(rdx_ml_cb.Load(min(40u + _3207, 2147483584u)));
-            float z192_1 = asfloat(rdx_ml_cb.Load(min(44u + _3207, 2147483584u)));
-            float s192_1 = asfloat(rdx_ml_cb.Load(min(48u + _3207, 2147483584u)));
-            float b192   = asfloat(rdx_ml_cb.Load(min(52u + _3207, 2147483584u)));
-            float dw192  = saturate(((z192_1 > _748) ? saturate((_748 - z192_0) * s192_0) : saturate(1.0f - s192_1 * (_748 - z192_1))) + b192);
-            ml_c = mad((ml_base192 - ml_c) * dw192, ml_1120_luma * ml_rem, ml_c);
+            float z192_0 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 36u)));
+            float s192_0 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 40u)));
+            float z192_1 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 44u)));
+            float s192_1 = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 48u)));
+            float b192   = asfloat(rdx_ml_cb.Load(rdx_safe_raw_off(_3207, 52u)));
+            float dw192  = saturate(((z192_1 > _748) ? saturate(rdx_mul_legacy(_748 - z192_0, s192_0)) : saturate(rdx_mul_legacy(-s192_1, _748 - z192_1) + 1.0f)) + b192);
+            float ml_192_w = rdx_mul_legacy(ml_1120_luma, ml_rem);
+            float3 ml_192_d = ml_base192 - ml_c;
+            ml_c = mad(float3(rdx_mul_legacy(ml_192_d.x, dw192), rdx_mul_legacy(ml_192_d.y, dw192), rdx_mul_legacy(ml_192_d.z, dw192)), ml_192_w, ml_c);
 
             _3358 = asuint(ml_c.x);
             _3359 = asuint(ml_c.y);
             _3360 = asuint(ml_c.z);
         }"""
         src = src.replace(anchor_mlut, replacement_mlut, 1)
+    else:
+        # Non-MLUT variants (Plain, DM, NMB, NMBDM): decode BYTES_IN_HEAP (bit 31) and clamp offsets for B+96u
+        b96_replacements = [
+            ("        uint _3207 = _10.Load(min(_3100, 2097151u) << 2u);",
+             "        uint _3207 = rdx_b96_hi ? (_3100 << 4u) : _10.Load(min(_3100, 2097151u) << 2u);"),
+            ("        if (int(heap_bab(_3101).Load(_3207)) < int(1u))",
+             "        if (int(heap_bab(_3101).Load(min(_3207, 2147483584u))) < int(1u))"),
+            ("heap_bab(_3101).Load(16u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 16u))"),
+            ("heap_bab(_3101).Load(20u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 20u))"),
+            ("heap_bab(_3101).Load(24u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 24u))"),
+            ("heap_bab(_3101).Load(28u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 28u))"),
+            ("heap_bab(_3101).Load(32u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 32u))"),
+            ("heap_bab(_3101).Load(36u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 36u))"),
+            ("heap_bab(_3101).Load(40u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 40u))"),
+            ("heap_bab(_3101).Load(44u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 44u))"),
+            ("heap_bab(_3101).Load(48u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 48u))"),
+            ("heap_bab(_3101).Load(52u + _3207)", "heap_bab(_3101).Load(rdx_safe_raw_off(_3207, 52u))"),
+        ]
+        for old, new in b96_replacements:
+            assert old in src, f"B+96 anchor not found: {old}"
+            src = src.replace(old, new, 1)
 
     # 6. Pre-tonemap RenoDX tone mapping & grading inside HDR LUT path (C3, C4, H1, H2, M1-M5, L1-L2)
     anchor2 = """        float4 _3404 = heap_tex3d(min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
@@ -524,7 +597,7 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
             {
                 // PS_Composite HDR output is always direct linear AP1 nits (1.0 = 1.0 cd/m^2,
                 // verified by 6c948c6e PQ encode multiplying by 1e-4). Using exact 1.0 avoids any
-                // discontinuous scale jump if LUT2 darkens during fades or menu overlays.
+                // discontinuous scale jump if LUT2 darkens during fades or overlays.
                 const float rdx_units_per_nit = 1.0f;
 
                 // Clamp effective paper white <= target peak so GameNits > PeakNits cannot exceed PeakNits (M1)
@@ -550,11 +623,11 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
                 else
                 {
                     // LUT2-anchored RenoDX HDR Upgrade:
-                    // Preserve 100% of the pipeline's LUT1+LUT2 chromaticity, dynamic LUT2 transitions,
+                    // Preserve 100% of the game's LUT1+LUT2 chromaticity, dynamic LUT transitions,
                     // menu grading, and ACES highlight desaturation (rdx_vanilla), while smoothly
                     // un-compressing LUT2's highlight shoulder above y_van > 0.5 using pre-LUT2 linear
                     // scene energy so RenoDRT/ACES/DICE/Reinhard can scale peaks cleanly up to true
-                    // rdx_peak_nits (200-4000 nits) with zero transition or menu color artifacts.
+                    // rdx_peak_nits (200-4000 nits) with clean dynamic transitions.
                     float3 rdx_ungraded = rdx_sanitize(float3(asfloat(_3087), asfloat(_3086), asfloat(_3088)));
                     float3 rdx_pre_lut2 = rdx_sanitize(float3(0.18f * exp2(_232), 0.18f * exp2(_233), 0.18f * exp2(_234)) - 0.00310505204834044f);
 
@@ -569,14 +642,28 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
                         rdx_y_lin = lerp(rdx_y_gr, rdx_y_ug, smoothstep(16.0f, 48.0f, rdx_y_ug));
                     }
 
-                    // Un-compress LUT2's highlight shoulder ONLY where LUT2 output is actually bright
-                    // (y_van > 0.5), never on shadows, midtones, fades, or darkened menu pixels.
+                    // Probe LUT2's actual neutral diffuse-white scale (at scene 1.0) and ceiling peak
+                    // on the current frame (2 constant texel fetches = L1 cache hit across all pixels).
+                    float rdx_uv_w1 = mad(_3374, 0.59508669376373291015625f, _3376);
+                    float rdx_lut_w1 = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(rdx_uv_w1, rdx_uv_w1, rdx_uv_w1), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+                    float rdx_lut_peak = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(1.0f, 1.0f, 1.0f), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+
+                    // Exposure-match pre-LUT2 linear luminance to LUT2's exact 1.0 diffuse-white output
+                    // so we never apply a +1 EV blow-out on mid-bright surfaces or transition flashes.
+                    float rdx_y_lin_matched = rdx_y_lin * clamp(rdx_lut_w1, 0.1f, 1.5f);
+
+                    // Un-compress ONLY LUT2's upper highlight ceiling (> 65% of LUT2's own peak,
+                    // e.g. > ~500 nits on an 800-nit display) so normal sunlit surfaces, dynamic LUT2
+                    // transitions, and menu grading stay 100% intact while true speculars scale to peak.
+                    float rdx_sh_lo = max(rdx_lut_peak * 0.65f, 1.5f);
+                    float rdx_sh_hi = max(rdx_lut_peak * 0.95f, rdx_sh_lo + 0.15f);
+                    float rdx_max_uncomp = clamp(max(rdx_peak_ratio / max(rdx_lut_peak, 1.0f) * 1.5f, 4.0f), 4.0f, 16.0f);
                     float3 rdx_graded_hdr = rdx_vanilla;
-                    if (rdx_y_van > 0.5f && rdx_y_lin > rdx_y_van)
+                    if (rdx_lut_peak > 1.5f && rdx_y_van > rdx_sh_lo && rdx_y_lin_matched > rdx_y_van)
                     {
-                        float rdx_uncomp_w = smoothstep(0.5f, 1.5f, rdx_y_van);
-                        float rdx_y_restored = lerp(rdx_y_van, rdx_y_lin, rdx_uncomp_w);
-                        rdx_graded_hdr = rdx_vanilla * min(rdx_y_restored / rdx_y_van, 16.0f);
+                        float rdx_uncomp_w = smoothstep(rdx_sh_lo, rdx_sh_hi, rdx_y_van);
+                        float rdx_y_restored = lerp(rdx_y_van, rdx_y_lin_matched, rdx_uncomp_w);
+                        rdx_graded_hdr = rdx_vanilla * min(rdx_y_restored / rdx_y_van, rdx_max_uncomp);
                     }
 
                     float3 rdx_scene = lerp(rdx_ungraded, rdx_graded_hdr, saturate(rdx_color_grade_strength));
@@ -661,6 +748,12 @@ float safe_pow(float x, float e)
     return (x > 0.0f) ? pow(x, e) : 0.0f;
 }
 
+uint safe_raw_off(uint base_off, uint field_off)
+{
+    uint sum = base_off + field_off;
+    return min((sum < base_off) ? field_off : sum, 2147483584u);
+}
+
 float sdr_srgb_encode(float x, float gamma, float off)
 {
     float a = off + 1.0f;
@@ -709,8 +802,8 @@ float4 main(PSInput input) : SV_Target0
     uint cb0_base = cb0_hi ? (cb0_w << 4u) : cb0_shift;
     ByteAddressBuffer cb0 = ResourceDescriptorHeap[cb0_slot];
 
-    uint xfer_mode = cb0.Load(min(cb0_base + 88u, 2147483584u));
-    uint do_d65    = cb0.Load(min(cb0_base + 92u, 2147483584u));
+    uint xfer_mode = cb0.Load(safe_raw_off(cb0_base, 88u));
+    uint do_d65    = cb0.Load(safe_raw_off(cb0_base, 92u));
 
     // 4. Bypass downstream Reinhard highlight shoulder (C2: 800 -> 760 nit cap) only in HDR modes (M2)
     //    when RenoDX tone mapping is active. UI peaks (~200-300 nits) are well below the 0.9*M knee.
@@ -743,15 +836,15 @@ float4 main(PSInput input) : SV_Target0
     }
 
     // 6. Output primaries matrix (cb0[0..32], e.g. XYZ D65 -> BT.2020)
-    float m00 = asfloat(cb0.Load(min(cb0_base +  0u, 2147483584u)));
-    float m01 = asfloat(cb0.Load(min(cb0_base +  4u, 2147483584u)));
-    float m02 = asfloat(cb0.Load(min(cb0_base +  8u, 2147483584u)));
-    float m10 = asfloat(cb0.Load(min(cb0_base + 12u, 2147483584u)));
-    float m11 = asfloat(cb0.Load(min(cb0_base + 16u, 2147483584u)));
-    float m12 = asfloat(cb0.Load(min(cb0_base + 20u, 2147483584u)));
-    float m20 = asfloat(cb0.Load(min(cb0_base + 24u, 2147483584u)));
-    float m21 = asfloat(cb0.Load(min(cb0_base + 28u, 2147483584u)));
-    float m22 = asfloat(cb0.Load(min(cb0_base + 32u, 2147483584u)));
+    float m00 = asfloat(cb0.Load(safe_raw_off(cb0_base,  0u)));
+    float m01 = asfloat(cb0.Load(safe_raw_off(cb0_base,  4u)));
+    float m02 = asfloat(cb0.Load(safe_raw_off(cb0_base,  8u)));
+    float m10 = asfloat(cb0.Load(safe_raw_off(cb0_base, 12u)));
+    float m11 = asfloat(cb0.Load(safe_raw_off(cb0_base, 16u)));
+    float m12 = asfloat(cb0.Load(safe_raw_off(cb0_base, 20u)));
+    float m20 = asfloat(cb0.Load(safe_raw_off(cb0_base, 24u)));
+    float m21 = asfloat(cb0.Load(safe_raw_off(cb0_base, 28u)));
+    float m22 = asfloat(cb0.Load(safe_raw_off(cb0_base, 32u)));
 
     float3 out_rgb = float3(
         m00 * xyz.x + m01 * xyz.y + m02 * xyz.z,
@@ -782,17 +875,17 @@ float4 main(PSInput input) : SV_Target0
     else if (xfer_mode == 2u)
     {
         // scRGB linear FP16
-        float s00 = asfloat(cb0.Load(min(cb0_base + 36u, 2147483584u)));
-        float s01 = asfloat(cb0.Load(min(cb0_base + 40u, 2147483584u)));
-        float s02 = asfloat(cb0.Load(min(cb0_base + 44u, 2147483584u)));
-        float s10 = asfloat(cb0.Load(min(cb0_base + 48u, 2147483584u)));
-        float s11 = asfloat(cb0.Load(min(cb0_base + 52u, 2147483584u)));
-        float s12 = asfloat(cb0.Load(min(cb0_base + 56u, 2147483584u)));
-        float s20 = asfloat(cb0.Load(min(cb0_base + 60u, 2147483584u)));
-        float s21 = asfloat(cb0.Load(min(cb0_base + 64u, 2147483584u)));
-        float s22 = asfloat(cb0.Load(min(cb0_base + 68u, 2147483584u)));
-        float lo  = asfloat(cb0.Load(min(cb0_base + 72u, 2147483584u)));
-        float hi  = asfloat(cb0.Load(min(cb0_base + 76u, 2147483584u)));
+        float s00 = asfloat(cb0.Load(safe_raw_off(cb0_base, 36u)));
+        float s01 = asfloat(cb0.Load(safe_raw_off(cb0_base, 40u)));
+        float s02 = asfloat(cb0.Load(safe_raw_off(cb0_base, 44u)));
+        float s10 = asfloat(cb0.Load(safe_raw_off(cb0_base, 48u)));
+        float s11 = asfloat(cb0.Load(safe_raw_off(cb0_base, 52u)));
+        float s12 = asfloat(cb0.Load(safe_raw_off(cb0_base, 56u)));
+        float s20 = asfloat(cb0.Load(safe_raw_off(cb0_base, 60u)));
+        float s21 = asfloat(cb0.Load(safe_raw_off(cb0_base, 64u)));
+        float s22 = asfloat(cb0.Load(safe_raw_off(cb0_base, 68u)));
+        float lo  = asfloat(cb0.Load(safe_raw_off(cb0_base, 72u)));
+        float hi  = asfloat(cb0.Load(safe_raw_off(cb0_base, 76u)));
 
         float3 sc = max(mad(out_rgb, hi - lo, lo), 0.0f);
         float3 sc_xyz = float3(
@@ -810,8 +903,8 @@ float4 main(PSInput input) : SV_Target0
     else if (xfer_mode == 1u)
     {
         // sRGB
-        float gamma = asfloat(cb0.Load(min(cb0_base + 80u, 2147483584u)));
-        float off   = asfloat(cb0.Load(min(cb0_base + 84u, 2147483584u)));
+        float gamma = asfloat(cb0.Load(safe_raw_off(cb0_base, 80u)));
+        float off   = asfloat(cb0.Load(safe_raw_off(cb0_base, 84u)));
         float3 s = saturate(out_rgb);
         enc = float3(
             sdr_srgb_encode(s.r, gamma, off),
@@ -822,7 +915,7 @@ float4 main(PSInput input) : SV_Target0
     else if (xfer_mode == 0u)
     {
         // Pure gamma
-        float gamma = asfloat(cb0.Load(min(cb0_base + 80u, 2147483584u)));
+        float gamma = asfloat(cb0.Load(safe_raw_off(cb0_base, 80u)));
         float3 s = saturate(out_rgb);
         float inv_g = 1.0f / max(gamma, 1e-6f);
         enc = float3(safe_pow(s.r, inv_g), safe_pow(s.g, inv_g), safe_pow(s.b, inv_g));
@@ -893,26 +986,26 @@ compiled["kRenoDxPq6c94"] = compile_hlsl(PQ_6C94_HLSL, "6c948c6e56430fb7_renodx"
 
 if os.path.isfile(ORIG_7C64_DXIL):
     orig_7c64 = open(ORIG_7C64_DXIL, "rb").read()
-    sz_7c64, h_7c64 = len(orig_7c64), fnv1a64(orig_7c64)
+    len_7c64, h_7c64 = len_7c64, fnv1a64(orig_7c64)
 else:
-    sz_7c64, h_7c64 = 22124, 0x2368ED899165494C
+    len_7c64, h_7c64 = 22124, 0x2368ED899165494C
 
 if os.path.isfile(ORIG_6C94_DXIL):
     orig_6c94 = open(ORIG_6C94_DXIL, "rb").read()
-    sz_6c94, h_6c94 = len(orig_6c94), fnv1a64(orig_6c94)
+    len_6c94, h_6c94 = len_6c94, fnv1a64(orig_6c94)
 else:
-    sz_6c94, h_6c94 = 10853, 0x95E2AD4A4D9B03C1
+    len_6c94, h_6c94 = 10853, 0x95E2AD4A4D9B03C1
 
-print(f"Original 7c649c422f6208e4.pixel.dxil: {sz_7c64} bytes, FNV1a64 = 0x{h_7c64:016X}")
-print(f"Original 6c948c6e56430fb7_t0.cso:     {sz_6c94} bytes, FNV1a64 = 0x{h_6c94:016X}")
+print(f"Reference 7c649c422f6208e4: {len_7c64} bytes, FNV1a64 = 0x{h_7c64:016X}")
+print(f"Reference 6c948c6e56430fb7: {len_6c94} bytes, FNV1a64 = 0x{h_6c94:016X}")
 
 with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("#pragma once\n#include <cstddef>\n#include <cstdint>\n\n")
     f.write("// Shader match targets: shader-replace 7c649c422f6208e4, all 12 translated PS_Composite* variants,\n")
     f.write("// and final PQ output shader 6c948c6e56430fb7 (plus universal ISG1/OSG1 signature fallbacks).\n")
-    f.write(f"static constexpr size_t   kOrig7c64Size = {sz_7c64}u;\n")
+    f.write(f"static constexpr size_t   kOrig7c64Size = {len_7c64}u;\n")
     f.write(f"static constexpr uint64_t kOrig7c64Hash = 0x{h_7c64:016X}ULL;\n")
-    f.write(f"static constexpr size_t   kOrig6c94Size = {sz_6c94}u;\n")
+    f.write(f"static constexpr size_t   kOrig6c94Size = {len_6c94}u;\n")
     f.write(f"static constexpr uint64_t kOrig6c94Hash = 0x{h_6c94:016X}ULL;\n\n")
     f.write("// Exact ISG1/OSG1 chunk hashes unique to PS_Composite* (0 false positives in 50,142 shaders)\n")
     f.write("static constexpr uint64_t kCompIsg1Hash    = 0x4D236D99DDA01890ULL; // larp-shader translated\n")
@@ -929,8 +1022,8 @@ with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("    uint64_t hash;\n")
     f.write("};\n\n")
     f.write("static constexpr KnownPqShader kKnownPqShaders[] = {\n")
-    f.write(f"    {{ {sz_6c94:5d}u, 0x{h_6c94:016X}ULL }}, // larp-dilih 6c948c6e56430fb7\n")
-    f.write("    { 11027u, 0x0017EF1B31D6A59AULL }, // standard larp 6c948c6e56430fb7\n")
+    f.write(f"    {{ {len_6c94:5d}u, 0x{h_6c94:016X}ULL }}, // larp-dilih 6c948c6e56430fb7\n")
+    f.write("    { 11027u, 0x0017EF1B31D6A59AULL }, // standard larp / cnf 6c948c6e56430fb7\n")
     f.write("};\n\n")
     f.write("// Variant flags: bit 0 = DM (+960 distortion UV), bit 1 = NMB (+320 foreground layer), bit 2 = MaskedLUTs (6 extra 3D LUTs)\n")
     f.write("struct KnownCompositeShader {\n")
@@ -939,7 +1032,7 @@ with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("    uint8_t  variant_flags;\n")
     f.write("};\n\n")
     f.write("static constexpr KnownCompositeShader kKnownCompositeShaders[] = {\n")
-    f.write(f"    {{ {sz_7c64:5d}u, 0x{h_7c64:016X}ULL, 0u }}, // shader-replace 7c649c422f6208e4\n")
+    f.write(f"    {{ {len_7c64:5d}u, 0x{h_7c64:016X}ULL, 0u }}, // shader-replace 7c649c422f6208e4\n")
     f.write("    // larp-dilih translated PS_Composite* (12 variants)\n")
     f.write("    { 25860u, 0x7E1966883138E414ULL, 0u }, // Plain\n")
     f.write("    { 25864u, 0x6260A027514EBE50ULL, 1u }, // DM\n")
@@ -953,7 +1046,7 @@ with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("    { 37180u, 0x8C527B3970A08FFAULL, 6u }, // MaskedLUTs + NMB\n")
     f.write("    { 37428u, 0xD683689B553102E0ULL, 5u }, // MaskedLUTs + DM\n")
     f.write("    { 37636u, 0xBB99934D65555842ULL, 7u }, // MaskedLUTs + NMBDM\n")
-    f.write("    // standard larp translated PS_Composite* (12 variants)\n")
+    f.write("    // standard larp / cnf translated PS_Composite* (12 variants)\n")
     f.write("    { 26728u, 0x29FA5E9E0054A720ULL, 0u }, // Plain\n")
     f.write("    { 26728u, 0x289D405B17C98D28ULL, 1u }, // DM\n")
     f.write("    { 26836u, 0x7802C4F83A3D5C42ULL, 2u }, // NMB\n")

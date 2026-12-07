@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// larp-hdr.addon64 - HDR & RenoDX-style Tone Mapping Add-on for larp (ReShade 6.8+)
+// larp-hdr.addon64 - RenoDX HDR Add-on for larp (ReShade 6+)
 // - Unlocks native HDR10 / scRGB presentation on larp-based builds and forks
 //   via Xbox GDK HDR GUID discovery + DXGI SetColorSpace1 (steps aside if LARP_HDR=1 is active).
-// - Injects a true pre-UI linear AP1 tone mapper + grading + HDR vignette fix into
+// - Injects a true pre-UI linear AP1 RenoDX tone mapper + grading + HDR vignette fix into
 //   all 12 PS_Composite* variants (Plain, DM, NMB, NMBDM, Noise, MaskedLUTs) via b13/space50.
 // - Hooks the final PQ display output shader (6c948c6e56430fb7) to bypass its downstream
 //   Reinhard highlight shoulder (eliminating double-tonemapping & the ~761-nit ceiling).
-// - Provides a native "Larp HDR" tab inside the ReShade overlay with tone mapper selection,
+// - Provides a native "RenoDX" tab inside the ReShade overlay with tone mapper selection,
 //   peak/paper-white calibration, grading sliders, presets, and live HDR diagnostics.
 
 #define WIN32_LEAN_AND_MEAN
@@ -428,7 +428,8 @@ void load_config() {
 
             g_cfg.enabled = GetPrivateProfileIntW(L"RenoDX", L"Enabled", 1, ini.c_str());
             g_cfg.tone_map_type = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"RenoDX", L"ToneMapType", 1, ini.c_str())), 0, 4);
-            g_cfg.peak_nits = read_ini_float(ini.c_str(), L"RenoDX", L"PeakNits", 0.0f);
+            const float ini_peak = read_ini_float(ini.c_str(), L"RenoDX", L"PeakNits", 0.0f);
+            g_cfg.peak_nits = (ini_peak <= 0.0f) ? 0.0f : std::clamp(ini_peak, 200.0f, 4000.0f);
             g_cfg.game_nits = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"GameNits", 203.0f), 80.0f, 500.0f);
             g_cfg.exposure = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Exposure", 1.0f), 0.0f, 2.0f);
             g_cfg.highlights = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Highlights", 1.0f), 0.0f, 2.0f);
@@ -583,9 +584,10 @@ uint32_t __stdcall hook_try_enable_hdr(const void *self, uint32_t preference, XD
                 bool need_publish = false;
                 {
                     std::lock_guard<std::mutex> lock(g_caps_mutex);
+                    const bool had_hdr_caps = g_last_caps.initialized && g_last_caps.windows_hdr_active;
                     g_last_caps.windows_hdr_active = true;
-                    // M8: Preserve true 0.0000 OLED min_nits if DXGI detected it (native larp may clamp min to 0.001)
-                    if (g_last_caps.initialized && g_last_caps.min_nits <= 0.0001f && info->minToneMapLuminance > 0.0001f) {
+                    // M8: Preserve true 0.0000 OLED min_nits only if DXGI detected it on an active HDR output
+                    if (had_hdr_caps && g_last_caps.min_nits <= 0.0001f && info->minToneMapLuminance > 0.0001f) {
                         info->minToneMapLuminance = g_last_caps.min_nits;
                     }
                     // H3: Never clobber exact ContainingOutput max_nits with generic native values
@@ -862,20 +864,47 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
     constexpr uint32_t kAllowedStages = kPixelBit | static_cast<uint32_t>(reshade::api::shader_stage::vertex);
     bool has_pixel_stage = false;
     bool has_disallowed_stage = false;
+    bool has_ps_ud = false;
+    bool has_ps_t252 = false;
+    bool has_ps_t253 = false;
+    uint32_t ps_other_params = 0;
+    uint32_t ps_static_samplers = 0;
     uint32_t est_dwords = 0;
     auto check_vis = [&](reshade::api::shader_stage vis) {
         const uint32_t bits = static_cast<uint32_t>(vis);
         if (bits & kPixelBit) has_pixel_stage = true;
         if (bits & ~kAllowedStages) has_disallowed_stage = true;
     };
+    auto check_ps_binding = [&](reshade::api::descriptor_type dtype, uint32_t reg, uint32_t space, uint32_t count) {
+        const bool is_srv =
+            dtype == reshade::api::descriptor_type::shader_resource_view ||
+            dtype == reshade::api::descriptor_type::buffer_shader_resource_view;
+        if (is_srv && space == 1u && count == 1u) {
+            if (reg == 252u) { has_ps_t252 = true; return; }
+            if (reg == 253u) { has_ps_t253 = true; return; }
+        }
+        ++ps_other_params;
+    };
     for (uint32_t i = 0; i < param_count; ++i) {
         const auto &p = params[i];
         if (p.type == reshade::api::pipeline_layout_param_type::push_constants) {
             if (p.push_constants.dx_register_space == 50) return false; // already injected
             check_vis(p.push_constants.visibility);
+            if (static_cast<uint32_t>(p.push_constants.visibility) & kPixelBit) {
+                if (p.push_constants.dx_register_index == 0u &&
+                    p.push_constants.dx_register_space == 0u &&
+                    p.push_constants.count >= 9u && p.push_constants.count <= 16u) {
+                    has_ps_ud = true;
+                } else {
+                    ++ps_other_params;
+                }
+            }
             est_dwords += p.push_constants.count;
         } else if (p.type == reshade::api::pipeline_layout_param_type::push_descriptors) {
             check_vis(p.push_descriptors.visibility);
+            if (static_cast<uint32_t>(p.push_descriptors.visibility) & kPixelBit) {
+                check_ps_binding(p.push_descriptors.type, p.push_descriptors.dx_register_index, p.push_descriptors.dx_register_space, p.push_descriptors.count);
+            }
             est_dwords += 2u;
         } else if (p.type == reshade::api::pipeline_layout_param_type::descriptor_table_with_flags ||
                    p.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges_and_flags) {
@@ -883,11 +912,18 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
             const auto *r = p.descriptor_table_with_flags.ranges;
             bool is_static_sampler = false;
             if (rc > 0 && r) {
-                for (uint32_t j = 0; j < rc; ++j) {
-                    check_vis(r[j].visibility);
-                }
                 if (rc == 1 && r[0].static_samplers != nullptr) {
                     is_static_sampler = true;
+                }
+                for (uint32_t j = 0; j < rc; ++j) {
+                    check_vis(r[j].visibility);
+                    if (static_cast<uint32_t>(r[j].visibility) & kPixelBit) {
+                        if (r[j].static_samplers != nullptr) {
+                            ps_static_samplers += std::max(1u, r[j].count);
+                        } else {
+                            check_ps_binding(r[j].type, r[j].dx_register_index, r[j].dx_register_space, r[j].count);
+                        }
+                    }
                 }
             }
             // M7: ReShade 6.x pads static-sampler slots with 1 dummy DWORD root constant in D3D12
@@ -898,16 +934,26 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
             if (rc > 0 && r) {
                 for (uint32_t j = 0; j < rc; ++j) {
                     check_vis(r[j].visibility);
+                    if (static_cast<uint32_t>(r[j].visibility) & kPixelBit) {
+                        check_ps_binding(r[j].type, r[j].dx_register_index, r[j].dx_register_space, r[j].count);
+                    }
                 }
             }
             est_dwords += 2u;
         }
     }
 
-    // Only extend vertex+pixel graphics root signatures (PS_Composite* uses vertex + pixel params;
-    // 6c948c6e uses pixel-only params). Leaving compute (`all`) and mesh/amplification/geometry
-    // root signatures untouched preserves ~85%+ of cached PSO blobs on disk when installing/removing.
-    if (!has_pixel_stage || has_disallowed_stage || (est_dwords + 16u) > 64u) return false;
+    // Narrowly match only the exact pixel root-signature shape shared by PS_Composite* (3 static samplers)
+    // and 6c948c6e PQ output (1 static sampler): pixel b0/space0 (UserData) + t252/space1 + t253/space1 only.
+    // Leaves ~99% of graphics/compute PSOs untouched so on-disk pipeline caches stay valid.
+    if (!has_pixel_stage || has_disallowed_stage ||
+        !has_ps_ud || !has_ps_t252 || !has_ps_t253 ||
+        ps_other_params != 0u ||
+        (ps_static_samplers != 1u && ps_static_samplers != 3u) ||
+        param_count > 10u ||
+        (est_dwords + 16u) > 64u) {
+        return false;
+    }
 
     tl_layout_params.assign(params, params + param_count);
     reshade::api::pipeline_layout_param extra{};
@@ -1002,7 +1048,7 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         }
 
         if (!matched) {
-            // 2. Check known PS_Composite* hashes (shader-replace + 12 larp-dilih + 12 standard larp)
+            // 2. Check known PS_Composite* hashes (shader-replace + 12 larp-dilih + 12 standard larp/cnf)
             bool size_hit = false;
             for (const auto &entry : kKnownCompositeShaders) {
                 if (sz == entry.size) {
@@ -1026,6 +1072,8 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                 matched = true;
                 kind = kShaderComposite;
                 variant_flags = (sz >= 35000u) ? 4u : 0u;
+                log_warn("PS_Composite matched via ISG1/OSG1 fallback (size=%zu, hash=0x%016llX, fallback_variant=%u) — add hash to kKnownCompositeShaders for exact DM/NMB flags.",
+                         sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)), static_cast<unsigned>(variant_flags));
             }
         }
 
@@ -1263,6 +1311,7 @@ void apply_preset(Config &c, int preset_id) {
             c.vignette_strength = 0.0f;
             break;
         case 4: // Off / Vanilla
+            c.enabled = 0;
             c.tone_map_type = 0;
             c.vignette_strength = 1.0f;
             break;
