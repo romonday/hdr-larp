@@ -124,7 +124,7 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_tone_map_type;        // 0=Vanilla, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard
     float rdx_peak_nits;            // Target display peak brightness (nits)
     float rdx_game_nits;            // Game paper white brightness (nits, ref 203)
-    float rdx_display_max_nits;     // Display/game max peak nits for unit normalization
+    uint  rdx_heap_view_slot;       // Host larp heap_view_slot (e.g. 606783; auto-detected from DXIL)
     float rdx_exposure;             // Linear exposure multiplier (1.0 = neutral)
     float rdx_highlights;           // Highlight gain/power (1.0 = neutral)
     float rdx_shadows;              // Shadow lift/depth (1.0 = neutral)
@@ -417,6 +417,7 @@ struct SPIRV_Cross_Output
 void frag_main()
 {
     uint4 _498 = ud[2];
+    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;
     uint _499 = _498.y;
     uint _502 = ((_499 >> 5u) << 2u);
     uint _515 = _498.x;
@@ -427,7 +428,7 @@ void frag_main()
     uint cb_word = _9.Load(((_499 + 1344u) >> 5u) << 2u);
     bool cb_hi = (cb_word >> 31u) != 0u;
     uint cb_base = cb_hi ? (cb_word << 4u) : 0u;
-    uint cb_slot = min((cb_hi ? 606783u : cb_word), 999999u);
+    uint cb_slot = cb_hi ? rdx_hv_slot : min(cb_word, 999999u);
     ByteAddressBuffer cb = heap_bab(cb_slot);
     // The list words read at more than one place, each once here, where every use is dominated:
     // table A +0xc0 (console 0xb00, 0x155c), A +0x2a0 (0xb5c, 0x1590), B +0x500 (0x1360, 0x1580).
@@ -436,7 +437,7 @@ void frag_main()
     uint _4012 = _9.Load(((_499 + 1280u) >> 5u) << 2u);
     bool _4014 = (_4012 >> 31u) != 0u;
     uint _4016 = _4014 ? (_4012 << 4u) : 0u;
-    uint _4018 = min((_4014 ? 606783u : _4012), 999999u);
+    uint _4018 = _4014 ? rdx_hv_slot : min(_4012, 999999u);
     bool rdx_is_hdr = (asuint(asfloat(heap_bab(_4018).Load4(min(_4016, 2147483584u))).w) != 0u);
     float4 r510 = CB4(1296);   // 0x510: .y 0x514 (0x9c), .w 0x51c (0xbfc)
     uint _564 = asuint(r510.y);
@@ -714,7 +715,7 @@ void frag_main()
     }
     uint _1377 = _9.Load(((_515 + 128u) >> 5u) << 2u);
     bool rdx_a128_hi = (_1377 >> 31u) != 0u;
-    uint _1378 = min(rdx_a128_hi ? 606783u : _1377, 999999u);
+    uint _1378 = rdx_a128_hi ? rdx_hv_slot : min(_1377, 999999u);
     uint rdx_a128_off = min(rdx_a128_hi ? (_1377 << 4u) : _10.Load(min(_1377, 2097151u) << 2u), 2147483584u);
     float _1392 = asfloat(heap_bab(_1378).Load(rdx_a128_off));
     float _1393 = asfloat(_1372);
@@ -935,7 +936,7 @@ void frag_main()
     // The dword at byte 0x5f0 of the buffer at table A +0xc0, plus its view's shift (console 0xb00, 0x155c),
     // and with it the layer of the 2-D array at A +0x2a0 both reads take (0xb48, 0x1578): once.
     bool rdx_a192_hi = (_2561 >> 31u) != 0u;
-    uint rdx_a192_slot = min(rdx_a192_hi ? 606783u : _2561, 999999u);
+    uint rdx_a192_slot = rdx_a192_hi ? rdx_hv_slot : min(_2561, 999999u);
     uint rdx_a192_base = rdx_a192_hi ? (_2561 << 4u) : _10.Load(min(_2561, 2097151u) << 2u);
     uint _2673 = heap_bab(rdx_a192_slot).Load(rdx_safe_raw_off(rdx_a192_base, 1520u)) & 31u;
     uint _3412;
@@ -995,7 +996,7 @@ void frag_main()
         precise float _175 = _2635 * _2641;
         uint _2653 = _9.Load(((_499 + 1312u) >> 5u) << 2u);
         bool _2655 = (_2653 >> 31u) != 0u;
-        uint _2659 = min((_2655 ? 606783u : _2653), 999999u);
+        uint _2659 = _2655 ? rdx_hv_slot : min(_2653, 999999u);
         uint _2663 = min(((_2655 ? (_2653 << 4u) : 0u) + 64u), 2147483584u) >> 2u;
         float2 _2670 = asfloat(heap_bab(_2659).Load4(_2663 * 4).xy);
         float _2671 = _2670.x;
@@ -1243,7 +1244,7 @@ void frag_main()
         uint _3095 = (((_499 + 96u) >> 5u) << 2u);
         uint _3100 = _9.Load(_3095);
         bool rdx_b96_hi = (_3100 >> 31u) != 0u;
-        uint _3101 = min(rdx_b96_hi ? 606783u : _3100, 999999u);
+        uint _3101 = rdx_b96_hi ? rdx_hv_slot : min(_3100, 999999u);
         float4 _3131 = heap_tex3d(min(_9.Load(((_499 + 576u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(0.069264076650142669677734375f, log2(_201), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_203), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_202), 0.5922052860260009765625f)), 0.0f);
         float _3132 = _3131.x;
         float _3134 = _3131.y;

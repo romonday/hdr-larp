@@ -74,7 +74,7 @@ struct RenoDXShaderData {
     float tone_map_type;          // 0=Vanilla, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard
     float peak_nits;              // Target display peak brightness (nits)
     float game_nits;              // Paper white brightness (nits, ref 203)
-    float display_max_nits;       // Game's configured peak nits (for native buffer normalization)
+    uint32_t heap_view_slot;      // Host larp heap_view_slot (auto-detected from DXIL, default 606783)
     float exposure;               // 1.0 = neutral
     float highlights;             // 1.0 = neutral
     float shadows;                // 1.0 = neutral
@@ -183,6 +183,7 @@ std::atomic<uint32_t> g_comp_pso_count{0};
 std::atomic<uint32_t> g_pq_pso_count{0};
 std::atomic<uint64_t> g_comp_draw_count{0};
 std::atomic<uint64_t> g_pq_draw_count{0};
+std::atomic<uint32_t> g_detected_heap_view_slot{606783u};
 
 // Thread-local staging buffers for create_pipeline_layout & create_pipeline -> init_pipeline
 thread_local std::vector<reshade::api::pipeline_layout_param> tl_layout_params;
@@ -244,6 +245,273 @@ bool matches_composite_dxbc_signature(const void *code, size_t code_size) {
 bool matches_pq_dxbc_signature(const void *code, size_t code_size) {
     return matches_ps_dxbc_signature(code, code_size, 8000u, 16000u, kPqIsg1Hash, kPqOsg1Hash) ||
            matches_ps_dxbc_signature(code, code_size, 8000u, 16000u, kPqDxcIsg1Hash, kPqDxcOsg1Hash);
+}
+
+// Lightweight, bounds-checked LLVM 3.7 DXIL bitcode analyzer:
+// - Verifies PS_Composite unique table offsets (576, 992, 1216, 1248, 1280, 1344) -> 0 false positives on any fork
+// - Detects exact DM (+960: add_960 >= 2), NMB (+320), and MaskedLUTs (+1088) flags on ANY larp fork
+// - Extracts the host fork's exact heap_view_slot (constant in [100000..999998], e.g. 606783)
+struct DxilAnalysis {
+    bool parsed = false;
+    bool has_comp_sig = false;
+    bool has_dm = false;
+    bool has_nmb = false;
+    bool has_mlut = false;
+    uint32_t heap_view_slot = 0;
+};
+
+struct DxilBitReader {
+    const uint8_t *data = nullptr;
+    size_t total_bits = 0;
+    size_t bitpos = 0;
+    bool eof = false;
+
+    uint64_t read(uint32_t n) {
+        if (n == 0) return 0;
+        if (n > 64 || bitpos + n > total_bits) {
+            eof = true;
+            bitpos = total_bits;
+            return 0;
+        }
+        uint64_t v = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const size_t bi = bitpos >> 3;
+            v |= (static_cast<uint64_t>((data[bi] >> (bitpos & 7)) & 1u)) << i;
+            ++bitpos;
+        }
+        return v;
+    }
+
+    uint64_t vbr(uint32_t w) {
+        if (w < 2 || w > 32) { eof = true; return 0; }
+        uint64_t v = 0;
+        uint32_t shift = 0;
+        const uint64_t mask = (1ULL << (w - 1)) - 1ULL;
+        const uint64_t cont = 1ULL << (w - 1);
+        for (uint32_t iter = 0; iter < 16 && !eof; ++iter) {
+            const uint64_t chunk = read(w);
+            if (shift < 64) v |= (chunk & mask) << shift;
+            if ((chunk & cont) == 0) return v;
+            shift += (w - 1);
+        }
+        eof = true;
+        return v;
+    }
+
+    void align32() {
+        const size_t rem = bitpos & 31u;
+        if (rem != 0) bitpos = std::min(bitpos + (32u - rem), total_bits);
+    }
+};
+
+struct BcAbbrevOp {
+    uint8_t kind = 0; // 0=lit, 1=fixed, 2=vbr, 3=array, 4=char6, 5=blob
+    uint32_t arg = 0;
+};
+
+DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
+    DxilAnalysis out{};
+    if (!code || code_size < 64u) return out;
+    const auto *b = reinterpret_cast<const uint8_t *>(code);
+    if (std::memcmp(b, "DXBC", 4) != 0) return out;
+    const uint32_t chunk_count = read_u32_le(b + 28);
+    if (chunk_count == 0 || chunk_count > 32 || 32u + chunk_count * 4u > code_size) return out;
+
+    const uint8_t *bc = nullptr;
+    size_t bc_sz = 0;
+    for (uint32_t i = 0; i < chunk_count; ++i) {
+        const uint32_t off = read_u32_le(b + 32u + i * 4u);
+        if (off + 32u > code_size) continue;
+        const uint32_t clen = read_u32_le(b + off + 4u);
+        if (off + 8u + clen > code_size) continue;
+        if (std::memcmp(b + off, "DXIL", 4) == 0 && clen >= 24u) {
+            const uint32_t rel_bc = read_u32_le(b + off + 24u);
+            const uint32_t sz_bc = read_u32_le(b + off + 28u);
+            const size_t abs_bc = static_cast<size_t>(off) + 16u + rel_bc;
+            if (sz_bc >= 8u && abs_bc + sz_bc <= code_size && b[abs_bc] == 'B' && b[abs_bc + 1] == 'C') {
+                bc = b + abs_bc + 4u;
+                bc_sz = sz_bc - 4u;
+                break;
+            }
+        }
+    }
+    if (!bc || bc_sz < 4u) return out;
+
+    DxilBitReader r{bc, bc_sz * 8u, 0, false};
+    std::unordered_map<uint32_t, std::vector<std::vector<BcAbbrevOp>>> block_info_abbrevs;
+
+    uint32_t comp_mask = 0; // bits 0..5 for 576, 992, 1216, 1248, 1280, 1344
+    uint32_t hv_candidate = 0;
+    uint32_t hv_count = 0;
+    int64_t val_idx = 0;
+    int64_t id_960 = -1;
+    int64_t fn_inst_idx = 0;
+    uint32_t add_960_cnt = 0;
+    bool in_fn = false;
+
+    auto read_abbrev_def = [&](std::vector<BcAbbrevOp> &ops) -> bool {
+        const uint64_t nops = r.vbr(5);
+        if (r.eof || nops > 64) return false;
+        ops.clear();
+        ops.reserve(static_cast<size_t>(nops));
+        for (uint64_t i = 0; i < nops && !r.eof; ++i) {
+            if (r.read(1) != 0) {
+                ops.push_back({0u, static_cast<uint32_t>(r.vbr(8))});
+            } else {
+                const uint8_t enc = static_cast<uint8_t>(r.read(3));
+                const uint32_t arg = (enc == 1u || enc == 2u) ? static_cast<uint32_t>(r.vbr(5)) : 0u;
+                ops.push_back({enc, arg});
+            }
+        }
+        return !r.eof;
+    };
+
+    auto parse_block = [&](auto &&self, uint32_t cur_bid, uint32_t abbrev_w, int depth, size_t limit_bits) -> void {
+        if (depth > 8 || abbrev_w < 2 || abbrev_w > 16 || r.eof) return;
+        std::vector<std::vector<BcAbbrevOp>> local_abbrevs;
+        auto it_bi = block_info_abbrevs.find(cur_bid);
+        if (it_bi != block_info_abbrevs.end()) local_abbrevs = it_bi->second;
+
+        uint32_t rec_guard = 0;
+        std::vector<uint64_t> rec;
+        while (!r.eof && r.bitpos + abbrev_w <= limit_bits && ++rec_guard < 100000u) {
+            const uint64_t eid = r.read(abbrev_w);
+            if (eid == 0) {
+                r.align32();
+                return;
+            } else if (eid == 1) {
+                const uint32_t sub_id = static_cast<uint32_t>(r.vbr(8));
+                const uint32_t sub_w = static_cast<uint32_t>(r.vbr(4));
+                r.align32();
+                const uint64_t sub_words = r.read(32);
+                const size_t end_pos = std::min(r.bitpos + static_cast<size_t>(sub_words) * 32u, limit_bits);
+                if (sub_id == 0) {
+                    uint32_t bi_target = UINT32_MAX;
+                    while (!r.eof && r.bitpos + sub_w <= end_pos) {
+                        const uint64_t beid = r.read(sub_w);
+                        if (beid == 0) { r.align32(); break; }
+                        else if (beid == 2) {
+                            std::vector<BcAbbrevOp> ops;
+                            if (!read_abbrev_def(ops)) break;
+                            if (bi_target != UINT32_MAX && block_info_abbrevs[bi_target].size() < 256) {
+                                block_info_abbrevs[bi_target].push_back(std::move(ops));
+                            }
+                        } else if (beid == 3) {
+                            const uint64_t code = r.vbr(6);
+                            const uint64_t nops = r.vbr(6);
+                            uint64_t first = 0;
+                            for (uint64_t k = 0; k < nops && !r.eof; ++k) {
+                                const uint64_t v = r.vbr(6);
+                                if (k == 0) first = v;
+                            }
+                            if (code == 1 && nops >= 1) bi_target = static_cast<uint32_t>(first);
+                        } else {
+                            break;
+                        }
+                    }
+                    r.bitpos = end_pos;
+                } else if (sub_id == 8 || sub_id == 11 || sub_id == 12) {
+                    const bool was_fn = in_fn;
+                    if (sub_id == 12) {
+                        in_fn = true;
+                        fn_inst_idx = val_idx;
+                    }
+                    self(self, sub_id, sub_w, depth + 1, end_pos);
+                    in_fn = was_fn;
+                    r.bitpos = end_pos;
+                } else {
+                    r.bitpos = end_pos;
+                }
+            } else if (eid == 2) {
+                std::vector<BcAbbrevOp> ops;
+                if (!read_abbrev_def(ops)) return;
+                if (local_abbrevs.size() < 256) local_abbrevs.push_back(std::move(ops));
+            } else {
+                uint32_t code = 0;
+                rec.clear();
+                if (eid == 3) {
+                    code = static_cast<uint32_t>(r.vbr(6));
+                    const uint64_t nops = r.vbr(6);
+                    if (nops > 4096) { r.eof = true; return; }
+                    for (uint64_t k = 0; k < nops && !r.eof; ++k) rec.push_back(r.vbr(6));
+                } else {
+                    const size_t aidx = static_cast<size_t>(eid - 4);
+                    if (aidx >= local_abbrevs.size()) { r.eof = true; return; }
+                    const auto &ops = local_abbrevs[aidx];
+                    for (size_t oi = 0; oi < ops.size() && !r.eof; ++oi) {
+                        const auto &op = ops[oi];
+                        if (op.kind == 0u) rec.push_back(op.arg);
+                        else if (op.kind == 1u) rec.push_back(r.read(op.arg));
+                        else if (op.kind == 2u) rec.push_back(r.vbr(op.arg));
+                        else if (op.kind == 3u) {
+                            const uint64_t n = r.vbr(6);
+                            if (oi + 1 >= ops.size() || n > 65536) { r.eof = true; return; }
+                            const auto &eop = ops[++oi];
+                            for (uint64_t k = 0; k < n && !r.eof; ++k) {
+                                if (eop.kind == 1u) r.read(eop.arg);
+                                else if (eop.kind == 2u) r.vbr(eop.arg);
+                                else if (eop.kind == 4u) r.read(6);
+                            }
+                        } else if (op.kind == 4u) rec.push_back(r.read(6));
+                        else if (op.kind == 5u) {
+                            const uint64_t n = r.vbr(6);
+                            r.align32();
+                            r.bitpos = std::min(r.bitpos + static_cast<size_t>(n) * 8u, limit_bits);
+                            r.align32();
+                        }
+                    }
+                    if (rec.empty()) continue;
+                    code = static_cast<uint32_t>(rec[0]);
+                    rec.erase(rec.begin());
+                }
+
+                if (cur_bid == 8 && (code == 7u || code == 8u || code == 9u)) {
+                    ++val_idx;
+                } else if (cur_bid == 11) {
+                    if (code != 1u) {
+                        if (code == 4u && !rec.empty()) {
+                            const uint64_t v = rec[0];
+                            const int64_t sv = (v & 1ULL) ? -static_cast<int64_t>(v >> 1) : static_cast<int64_t>(v >> 1);
+                            if (sv == 320) out.has_nmb = true;
+                            else if (sv == 1088) out.has_mlut = true;
+                            else if (sv == 960 && id_960 < 0 && !in_fn) id_960 = val_idx;
+                            else if (sv == 576) comp_mask |= 1u << 0;
+                            else if (sv == 992) comp_mask |= 1u << 1;
+                            else if (sv == 1216) comp_mask |= 1u << 2;
+                            else if (sv == 1248) comp_mask |= 1u << 3;
+                            else if (sv == 1280) comp_mask |= 1u << 4;
+                            else if (sv == 1344) comp_mask |= 1u << 5;
+                            else if (sv >= 100000 && sv <= 999998) {
+                                const uint32_t c = static_cast<uint32_t>(sv);
+                                if (hv_count == 0) { hv_candidate = c; hv_count = 1; }
+                                else if (hv_candidate != c) { ++hv_count; }
+                            }
+                        }
+                        if (in_fn) ++fn_inst_idx;
+                        else ++val_idx;
+                    }
+                } else if (cur_bid == 12) {
+                    if (code == 2u && rec.size() >= 3 && rec[2] == 0u && id_960 >= 0) {
+                        const int64_t a = fn_inst_idx - static_cast<int64_t>(rec[0]);
+                        const int64_t b_op = fn_inst_idx - static_cast<int64_t>(rec[1]);
+                        if (a == id_960 || b_op == id_960) ++add_960_cnt;
+                    }
+                    if (code != 1u && code != 10u && code != 11u && code != 12u && code != 15u &&
+                        code != 24u && code != 31u && code != 32u && code != 35u && code != 36u &&
+                        code != 39u && code != 42u) {
+                        ++fn_inst_idx;
+                    }
+                }
+            }
+        }
+    };
+
+    parse_block(parse_block, UINT32_MAX, 2u, 0, r.total_bits);
+    out.parsed = !r.eof;
+    out.has_comp_sig = (comp_mask == 0x3Fu);
+    out.has_dm = (add_960_cnt >= 2u);
+    if (hv_count == 1u) out.heap_view_slot = hv_candidate;
+    return out;
 }
 
 std::wstring get_addon_dir() {
@@ -316,7 +584,7 @@ RenoDXShaderData compute_shader_data(const Config &cfg, const DisplayCaps &caps)
     d.tone_map_type = static_cast<float>(cfg.tone_map_type);
     d.peak_nits = std::clamp(target_peak, 200.0f, 4000.0f);
     d.game_nits = std::clamp(cfg.game_nits, 80.0f, 500.0f);
-    d.display_max_nits = std::clamp(disp_max_nits, 200.0f, 10000.0f);
+    d.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
     d.exposure = cfg.exposure;
     d.highlights = cfg.highlights;
     d.shadows = cfg.shadows;
@@ -1067,17 +1335,40 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                     }
                 }
             }
-            // 3. Universal DXBC ISG1/OSG1 fallback for any future larp translator build (M4: detect MaskedLUTs by size)
+            // 3. Universal DXBC ISG1/OSG1 + DXIL bitcode analyzer for any larp fork (exact DM/NMB/MLUT + heap_view_slot)
             if (!matched && matches_composite_dxbc_signature(shader->code, sz)) {
-                matched = true;
-                kind = kShaderComposite;
-                variant_flags = (sz >= 35000u) ? 4u : 0u;
-                log_warn("PS_Composite matched via ISG1/OSG1 fallback (size=%zu, hash=0x%016llX, fallback_variant=%u) — add hash to kKnownCompositeShaders for exact DM/NMB flags.",
-                         sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)), static_cast<unsigned>(variant_flags));
+                const DxilAnalysis dx = analyze_ps_dxil(shader->code, sz);
+                if (dx.parsed && dx.has_comp_sig) {
+                    matched = true;
+                    kind = kShaderComposite;
+                    variant_flags = (dx.has_dm ? 1u : 0u) | (dx.has_nmb ? 2u : 0u) | (dx.has_mlut ? 4u : 0u);
+                    if (dx.heap_view_slot != 0u) {
+                        const uint32_t prev = g_detected_heap_view_slot.exchange(dx.heap_view_slot, std::memory_order_relaxed);
+                        if (prev != dx.heap_view_slot) {
+                            log_info("Auto-detected host heap_view_slot=%u (was %u)", dx.heap_view_slot, prev);
+                        }
+                    }
+                    log_info("PS_Composite matched via DXIL analyzer (size=%zu, hash=0x%016llX, variant=%u [DM=%u NMB=%u MLUT=%u], heap_slot=%u)",
+                             sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)),
+                             static_cast<unsigned>(variant_flags),
+                             dx.has_dm ? 1u : 0u, dx.has_nmb ? 1u : 0u, dx.has_mlut ? 1u : 0u,
+                             dx.heap_view_slot);
+                }
             }
         }
 
         if (!matched) return false;
+
+        // Also detect host heap_view_slot from hash-matched shaders (e.g. PQ output or known fork hashes)
+        if (kind == kShaderPqOutput) {
+            const DxilAnalysis dx = analyze_ps_dxil(shader->code, sz);
+            if (dx.parsed && dx.heap_view_slot != 0u) {
+                const uint32_t prev = g_detected_heap_view_slot.exchange(dx.heap_view_slot, std::memory_order_relaxed);
+                if (prev != dx.heap_view_slot) {
+                    log_info("Auto-detected host heap_view_slot=%u from PQ shader (was %u)", dx.heap_view_slot, prev);
+                }
+            }
+        }
 
         uint32_t param_idx = UINT32_MAX;
         {
@@ -1229,7 +1520,8 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
             const uint32_t param_idx = g_renodx_psos[i].param_index.load(std::memory_order_relaxed);
             const uint8_t kind = g_renodx_psos[i].kind.load(std::memory_order_relaxed);
             if (cmd_list && layout.handle != 0 && param_idx != UINT32_MAX) {
-                const RenoDXShaderData data = read_shader_data_lockfree();
+                RenoDXShaderData data = read_shader_data_lockfree();
+                data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
                 cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, param_idx, 0, 16, &data);
                 if (st) {
                     st->layout_handle = layout.handle;
@@ -1261,7 +1553,8 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
     auto *st = cmd_list->get_private_data<ActiveCmdPso>();
     if (!st || !st->active) return;
     if (st->layout_handle == layout.handle && layout_param != st->param_index) {
-        const RenoDXShaderData data = read_shader_data_lockfree();
+        RenoDXShaderData data = read_shader_data_lockfree();
+        data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
         cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, st->param_index, 0, 16, &data);
     }
 }

@@ -50,7 +50,7 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_tone_map_type;        // 0=Vanilla, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard
     float rdx_peak_nits;            // Target display peak brightness (nits)
     float rdx_game_nits;            // Game paper white brightness (nits, ref 203)
-    float rdx_display_max_nits;     // Display/game max peak nits for unit normalization
+    uint  rdx_heap_view_slot;       // Host larp heap_view_slot (e.g. 606783; auto-detected from DXIL)
     float rdx_exposure;             // Linear exposure multiplier (1.0 = neutral)
     float rdx_highlights;           // Highlight gain/power (1.0 = neutral)
     float rdx_shadows;              // Shadow lift/depth (1.0 = neutral)
@@ -311,8 +311,28 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
     assert anchor1 in src, "anchor1 not found"
     src = src.replace(anchor1, anchor1 + "\n" + RENODX_CBUFFER_AND_FUNCS, 1)
 
-    # 2. Hoist rdx_is_hdr once right after _4018 is computed (L2) and optionally compute DM distorted UV (B+960)
-    anchor_hdr = "    uint _4018 = min((_4014 ? 606783u : _4012), 999999u);"
+    # 2. Hoist dynamic heap_view_slot (default 606783u) right at top of frag_main()
+    anchor_hv = "    uint4 _498 = ud[2];"
+    assert anchor_hv in src, "anchor_hv not found"
+    src = src.replace(
+        anchor_hv,
+        anchor_hv + "\n    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;",
+        1,
+    )
+    # Replace hardcoded 606783u in base constant views (B+1344, B+1280, B+1312) with dynamic rdx_hv_slot
+    for old_slot, new_slot in [
+        ("uint cb_slot = min((cb_hi ? 606783u : cb_word), 999999u);",
+         "uint cb_slot = cb_hi ? rdx_hv_slot : min(cb_word, 999999u);"),
+        ("uint _4018 = min((_4014 ? 606783u : _4012), 999999u);",
+         "uint _4018 = _4014 ? rdx_hv_slot : min(_4012, 999999u);"),
+        ("uint _2659 = min((_2655 ? 606783u : _2653), 999999u);",
+         "uint _2659 = _2655 ? rdx_hv_slot : min(_2653, 999999u);"),
+    ]:
+        assert old_slot in src, f"slot anchor not found: {old_slot}"
+        src = src.replace(old_slot, new_slot, 1)
+
+    # 2b. Hoist rdx_is_hdr once right after _4018 is computed (L2) and optionally compute DM distorted UV (B+960)
+    anchor_hdr = "    uint _4018 = _4014 ? rdx_hv_slot : min(_4012, 999999u);"
     assert anchor_hdr in src, "anchor_hdr not found"
     hoist_code = anchor_hdr + "\n    bool rdx_is_hdr = (asuint(asfloat(heap_bab(_4018).Load4(min(_4016, 2147483584u))).w) != 0u);"
     if has_dm:
@@ -391,7 +411,7 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
         anchor_a128,
         """    uint _1377 = _9.Load(((_515 + 128u) >> 5u) << 2u);
     bool rdx_a128_hi = (_1377 >> 31u) != 0u;
-    uint _1378 = min(rdx_a128_hi ? 606783u : _1377, 999999u);
+    uint _1378 = rdx_a128_hi ? rdx_hv_slot : min(_1377, 999999u);
     uint rdx_a128_off = min(rdx_a128_hi ? (_1377 << 4u) : _10.Load(min(_1377, 2097151u) << 2u), 2147483584u);
     float _1392 = asfloat(heap_bab(_1378).Load(rdx_a128_off));""",
         1,
@@ -402,7 +422,7 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
     src = src.replace(
         anchor_a192,
         """    bool rdx_a192_hi = (_2561 >> 31u) != 0u;
-    uint rdx_a192_slot = min(rdx_a192_hi ? 606783u : _2561, 999999u);
+    uint rdx_a192_slot = rdx_a192_hi ? rdx_hv_slot : min(_2561, 999999u);
     uint rdx_a192_base = rdx_a192_hi ? (_2561 << 4u) : _10.Load(min(_2561, 2097151u) << 2u);
     uint _2673 = heap_bab(rdx_a192_slot).Load(rdx_safe_raw_off(rdx_a192_base, 1520u)) & 31u;""",
         1,
@@ -413,7 +433,7 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool) -> str:
     src = src.replace(
         anchor_b96_slot,
         """        bool rdx_b96_hi = (_3100 >> 31u) != 0u;
-        uint _3101 = min(rdx_b96_hi ? 606783u : _3100, 999999u);""",
+        uint _3101 = rdx_b96_hi ? rdx_hv_slot : min(_3100, 999999u);""",
         1,
     )
 
@@ -721,7 +741,7 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_tone_map_type;
     float rdx_peak_nits;
     float rdx_game_nits;
-    float rdx_display_max_nits;
+    uint  rdx_heap_view_slot;
     float rdx_exposure;
     float rdx_highlights;
     float rdx_shadows;
@@ -770,6 +790,7 @@ float sdr_srgb_encode(float x, float gamma, float off)
 float4 main(PSInput input) : SV_Target0
 {
     uint tblA = ud[2].x;
+    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;
 
     // 1. Sample linear AP1 input buffer (Game + UI) at table A + 64
     uint src_slot = min(_t252.Load(min(((tblA + 64u) >> 5u) << 2u, 2147483584u)), 999999u);
@@ -779,7 +800,7 @@ float4 main(PSInput input) : SV_Target0
     // 2. Load calibration CB at table A + 96
     uint cb1_w = _t252.Load(min(((tblA + 96u) >> 5u) << 2u, 2147483584u));
     bool cb1_hi = (cb1_w >> 31u) != 0u;
-    uint cb1_slot = min(cb1_hi ? 606783u : cb1_w, 999999u);
+    uint cb1_slot = cb1_hi ? rdx_hv_slot : min(cb1_w, 999999u);
     uint cb1_base = cb1_hi ? (cb1_w << 4u) : 0u;
     ByteAddressBuffer cb1 = ResourceDescriptorHeap[cb1_slot];
 
@@ -797,7 +818,7 @@ float4 main(PSInput input) : SV_Target0
     // 3. Load display output CB at table A + 0 (raw view with t253 shift when bit 31 == 0)
     uint cb0_w = _t252.Load(min((tblA >> 5u) << 2u, 2147483584u));
     bool cb0_hi = (cb0_w >> 31u) != 0u;
-    uint cb0_slot = min(cb0_hi ? 606783u : cb0_w, 999999u);
+    uint cb0_slot = cb0_hi ? rdx_hv_slot : min(cb0_w, 999999u);
     uint cb0_shift = _t253.Load(min(min(cb0_w, 2097151u) << 2u, 2147483584u));
     uint cb0_base = cb0_hi ? (cb0_w << 4u) : cb0_shift;
     ByteAddressBuffer cb0 = ResourceDescriptorHeap[cb0_slot];
@@ -924,7 +945,7 @@ float4 main(PSInput input) : SV_Target0
     // 8. Blue-noise dither (table A + 128 CB & table A + 32 Texture2DArray)
     uint cb2_w = _t252.Load(min(((tblA + 128u) >> 5u) << 2u, 2147483584u));
     bool cb2_hi = (cb2_w >> 31u) != 0u;
-    uint cb2_slot = min(cb2_hi ? 606783u : cb2_w, 999999u);
+    uint cb2_slot = cb2_hi ? rdx_hv_slot : min(cb2_w, 999999u);
     uint cb2_base = cb2_hi ? (cb2_w << 4u) : 0u;
     ByteAddressBuffer cb2 = ResourceDescriptorHeap[cb2_slot];
     uint4 dither_cfg = cb2.Load4(min(cb2_base + 32u, 2147483584u));

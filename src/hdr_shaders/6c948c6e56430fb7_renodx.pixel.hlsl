@@ -9,7 +9,7 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_tone_map_type;
     float rdx_peak_nits;
     float rdx_game_nits;
-    float rdx_display_max_nits;
+    uint  rdx_heap_view_slot;
     float rdx_exposure;
     float rdx_highlights;
     float rdx_shadows;
@@ -58,6 +58,7 @@ float sdr_srgb_encode(float x, float gamma, float off)
 float4 main(PSInput input) : SV_Target0
 {
     uint tblA = ud[2].x;
+    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;
 
     // 1. Sample linear AP1 input buffer (Game + UI) at table A + 64
     uint src_slot = min(_t252.Load(min(((tblA + 64u) >> 5u) << 2u, 2147483584u)), 999999u);
@@ -67,7 +68,7 @@ float4 main(PSInput input) : SV_Target0
     // 2. Load calibration CB at table A + 96
     uint cb1_w = _t252.Load(min(((tblA + 96u) >> 5u) << 2u, 2147483584u));
     bool cb1_hi = (cb1_w >> 31u) != 0u;
-    uint cb1_slot = min(cb1_hi ? 606783u : cb1_w, 999999u);
+    uint cb1_slot = cb1_hi ? rdx_hv_slot : min(cb1_w, 999999u);
     uint cb1_base = cb1_hi ? (cb1_w << 4u) : 0u;
     ByteAddressBuffer cb1 = ResourceDescriptorHeap[cb1_slot];
 
@@ -85,7 +86,7 @@ float4 main(PSInput input) : SV_Target0
     // 3. Load display output CB at table A + 0 (raw view with t253 shift when bit 31 == 0)
     uint cb0_w = _t252.Load(min((tblA >> 5u) << 2u, 2147483584u));
     bool cb0_hi = (cb0_w >> 31u) != 0u;
-    uint cb0_slot = min(cb0_hi ? 606783u : cb0_w, 999999u);
+    uint cb0_slot = cb0_hi ? rdx_hv_slot : min(cb0_w, 999999u);
     uint cb0_shift = _t253.Load(min(min(cb0_w, 2097151u) << 2u, 2147483584u));
     uint cb0_base = cb0_hi ? (cb0_w << 4u) : cb0_shift;
     ByteAddressBuffer cb0 = ResourceDescriptorHeap[cb0_slot];
@@ -212,7 +213,7 @@ float4 main(PSInput input) : SV_Target0
     // 8. Blue-noise dither (table A + 128 CB & table A + 32 Texture2DArray)
     uint cb2_w = _t252.Load(min(((tblA + 128u) >> 5u) << 2u, 2147483584u));
     bool cb2_hi = (cb2_w >> 31u) != 0u;
-    uint cb2_slot = min(cb2_hi ? 606783u : cb2_w, 999999u);
+    uint cb2_slot = cb2_hi ? rdx_hv_slot : min(cb2_w, 999999u);
     uint cb2_base = cb2_hi ? (cb2_w << 4u) : 0u;
     ByteAddressBuffer cb2 = ResourceDescriptorHeap[cb2_slot];
     uint4 dither_cfg = cb2.Load4(min(cb2_base + 32u, 2147483584u));
