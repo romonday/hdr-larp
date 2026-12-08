@@ -1,12 +1,12 @@
-// larp-hdr.addon64 v1.1.0 - RenoDX HDR Add-on for larp (ReShade 6+)
+// larp-hdr.addon64 v1.1.1 - RenoDX HDR Add-on for larp (ReShade 6+)
 // - Unlocks native HDR10 / scRGB presentation on larp-based builds and forks
 //   via Xbox GDK HDR GUID discovery + DXGI SetColorSpace1 (steps aside if LARP_HDR=1 is active).
 // - Injects a true pre-UI linear AP1 RenoDX tone mapper + OKLab/OKLCh color science + full-range
 //   LUT2 highlight uncompression + HDR vignette fix into all 12 PS_Composite* variants
 //   (Plain, DM, NMB, NMBDM, Noise*, MaskedLUTs*) via b13/space50.
-// - Hooks final PQ display output (6c948c6e56430fb7) + HDR UI compositing (886e627be0526323) in
-//   lockstep to bypass downstream Reinhard shoulder (including Vanilla+), neutralize cb1 black_pt
-//   (0.04 nits) & integer-truncated contrast_s for true 0.0000 OLED blacks, and control UI Nits.
+// - Hooks final PQ display output (6c948c6e56430fb7), 1-plane HDR UI compositing (886e627be0526323),
+//   and 2-plane host UI compositing (planes.rs) to bypass downstream Reinhard shoulder (including Vanilla+),
+//   neutralize cb1 black_pt (0.04 nits) & contrast_s for true 0.0000 OLED blacks, and control UI Nits at all resolutions.
 // - Provides a native "RenoDX" tab inside the ReShade overlay with 7 tone mappers, independent
 //   Game & UI Nits, Shoulder Start / White Clip, OKLab grading sliders, presets, and diagnostics.
 
@@ -96,9 +96,10 @@ struct RenoDXShaderData {
 static_assert(sizeof(RenoDXShaderData) == 20 * sizeof(float), "RenoDXShaderData must be 20 floats");
 
 enum ShaderKind : uint8_t {
-    kShaderComposite = 0,
-    kShaderPqOutput  = 1,
-    kShaderUiHdr     = 2,
+    kShaderComposite    = 0,
+    kShaderPqOutput     = 1,
+    kShaderUiHdr        = 2,
+    kShaderLarpPlanesUi = 3,
 };
 
 struct Config {
@@ -139,13 +140,15 @@ struct DisplayCaps {
     float max_ff_nits = 250.0f;
 };
 
-// Fixed lock-free table for tracked Composite + PQ PSOs (64 slots with freed-slot reuse — fixes H5)
+// Fixed lock-free table for tracked Composite + PQ + UI + 2-plane compositor PSOs (64 slots with freed-slot reuse — fixes H5)
 static constexpr size_t kMaxTrackedPsos = 64;
 struct AtomicTrackedPso {
     std::atomic<uint64_t> pipeline_handle{0};
     std::atomic<uint64_t> layout_handle{0};
     std::atomic<uint32_t> param_index{UINT32_MAX};
     std::atomic<uint8_t>  kind{kShaderComposite};
+    std::atomic<uint8_t>  pw_word{1};
+    std::atomic<uint8_t>  flags_word{2};
 };
 
 // Per-command-list active tracked PSO state attached directly via ReShade private data (fixes M1:
@@ -154,7 +157,14 @@ struct __declspec(uuid("4a9f2d81-7b3e-4c19-9f5a-8d2e1b6c3a40")) ActiveCmdPso {
     uint64_t layout_handle = 0;
     uint32_t param_index = UINT32_MAX;
     uint8_t  kind = kShaderComposite;
+    uint8_t  pw_word = 1;
+    uint8_t  flags_word = 2;
     bool     active = false;
+};
+
+struct PlanesLayoutInfo {
+    uint32_t param_index = UINT32_MAX;
+    uint32_t word_count = 0;
 };
 
 // Global state
@@ -179,12 +189,14 @@ std::atomic<uint32_t> g_shader_data_words[kShaderDataWords]{};
 
 std::atomic<bool> g_hook_installed{false};
 std::atomic<bool> g_hdr_applied{false};
+std::atomic<bool> g_last_sc_is_pq{false};
 TryEnableHdrFn g_orig_try_enable_hdr = nullptr;
 void **g_patched_slot = nullptr;
 
 // Pipeline layout & PSO tracking (thread-safe across larp's multi-threaded PSO compilers)
 std::shared_mutex g_layout_mutex;
 std::unordered_map<uint64_t, uint32_t> g_layout_param_index;
+std::unordered_map<uint64_t, PlanesLayoutInfo> g_planes_layout_info;
 
 std::mutex g_pso_write_mutex;
 AtomicTrackedPso g_renodx_psos[kMaxTrackedPsos];
@@ -192,10 +204,12 @@ std::atomic<uint32_t> g_renodx_pso_highwater{0};
 std::atomic<uint32_t> g_comp_pso_count{0};
 std::atomic<uint32_t> g_pq_pso_count{0};
 std::atomic<uint32_t> g_ui_pso_count{0};
+std::atomic<uint32_t> g_planes_ui_pso_count{0};
 std::atomic<bool>     g_ui_synced_frame{false}; // Latched per-frame on present so 886e627b & 6c948c6e never disagree mid-frame
 std::atomic<uint64_t> g_comp_draw_count{0};
 std::atomic<uint64_t> g_pq_draw_count{0};
 std::atomic<uint64_t> g_ui_draw_count{0};
+std::atomic<uint64_t> g_planes_ui_draw_count{0};
 std::atomic<uint32_t> g_detected_heap_view_slot{606783u};
 
 // Thread-local staging buffers for create_pipeline_layout & create_pipeline -> init_pipeline
@@ -203,6 +217,7 @@ thread_local std::vector<reshade::api::pipeline_layout_param> tl_layout_params;
 thread_local uint32_t tl_replaced_param_index = UINT32_MAX;
 thread_local uint8_t  tl_replaced_kind = kShaderComposite;
 thread_local uint8_t  tl_replaced_variant = 0;
+thread_local bool     tl_in_planes_override = false;
 
 uint64_t fnv1a64(const void *data, size_t size) {
     const auto *bytes = reinterpret_cast<const uint8_t *>(data);
@@ -262,6 +277,89 @@ bool matches_pq_dxbc_signature(const void *code, size_t code_size) {
 
 bool matches_ui_dxbc_signature(const void *code, size_t code_size) {
     return matches_ps_dxbc_signature(code, code_size, 4000u, 12000u, kUiIsg1Hash, kUiOsg1Hash);
+}
+
+// Match larp's host 2-plane UI compositor pixel shader (SM 5.x SHEX/SHDR with ST.2084 PQ + BT.709->BT.2020 constants)
+// and optionally extract exact paper_white_nits / flags DWORD offsets from RDEF.
+bool matches_larp_planes_ps(const void *code, size_t code_size, uint8_t &out_pw_word, uint8_t &out_flags_word) {
+    out_pw_word = 1u;
+    out_flags_word = 2u;
+    if (!code || code_size < 512u || code_size > 32768u) return false;
+    const auto *b = reinterpret_cast<const uint8_t *>(code);
+    if (std::memcmp(b, "DXBC", 4) != 0) return false;
+    const uint32_t total_size = read_u32_le(b + 24);
+    const uint32_t chunk_count = read_u32_le(b + 28);
+    if (total_size > code_size || chunk_count == 0 || chunk_count > 32) return false;
+    if (32u + chunk_count * 4u > code_size) return false;
+
+    bool has_shex_ps = false;
+    uint32_t const_mask = 0;
+    const uint8_t *rdef_body = nullptr;
+    uint32_t rdef_len = 0;
+
+    for (uint32_t i = 0; i < chunk_count; ++i) {
+        const uint32_t off = read_u32_le(b + 32u + i * 4u);
+        if (off + 8u > code_size) continue;
+        const uint32_t clen = read_u32_le(b + off + 4u);
+        if (off + 8u + clen > code_size) continue;
+        if ((std::memcmp(b + off, "SHEX", 4) == 0 || std::memcmp(b + off, "SHDR", 4) == 0) && clen >= 8u) {
+            const uint8_t *body = b + off + 8u;
+            const uint32_t ver = read_u32_le(body);
+            if (((ver >> 16u) & 0xFFFFu) == 0u) { // SM 4/5 Pixel Shader
+                has_shex_ps = true;
+                for (uint32_t pos = 0; pos + 4u <= clen; pos += 4u) {
+                    const uint32_t w = read_u32_le(body + pos);
+                    if (w == 0x429DB000u)      const_mask |= 1u << 0; // 78.84375f (PQ M2)
+                    else if (w == 0x3E232000u) const_mask |= 1u << 1; // 0.1593017578125f (PQ M1)
+                    else if (w == 0x3F560000u) const_mask |= 1u << 2; // 0.8359375f (PQ C1)
+                    else if (w == 0x4196D000u) const_mask |= 1u << 3; // 18.8515625f (PQ C2)
+                    else if (w == 0x41958000u) const_mask |= 1u << 4; // 18.6875f (PQ C3)
+                    else if (w == 0x3F209D8Bu) const_mask |= 1u << 5; // 0.6274039f (BT.709->BT.2020 R.r)
+                }
+            }
+        } else if (std::memcmp(b + off, "RDEF", 4) == 0 && clen >= 28u) {
+            rdef_body = b + off + 8u;
+            rdef_len = clen;
+        }
+    }
+
+    if (!has_shex_ps || const_mask != 0x3Fu) return false;
+
+    // Optional RDEF reflection pass to auto-detect exact DWORD offsets across forks
+    if (rdef_body && rdef_len >= 28u) {
+        const uint32_t cb_count = read_u32_le(rdef_body + 0u);
+        const uint32_t cb_off   = read_u32_le(rdef_body + 4u);
+        const uint32_t target   = read_u32_le(rdef_body + 16u);
+        const bool is_rd11 = (rdef_len >= 60u) && (((target >> 8u) & 0xFFu) >= 5u) && (read_u32_le(rdef_body + 32u) == 60u);
+        const uint32_t cb_stride  = is_rd11 ? read_u32_le(rdef_body + 36u) : 24u;
+        const uint32_t var_stride = is_rd11 ? read_u32_le(rdef_body + 44u) : 24u;
+        if (cb_count > 0u && cb_count <= 16u && cb_stride >= 24u && cb_stride <= 128u && var_stride >= 24u && var_stride <= 128u) {
+            for (uint32_t cbi = 0; cbi < cb_count; ++cbi) {
+                const uint64_t cpos = static_cast<uint64_t>(cb_off) + static_cast<uint64_t>(cbi) * cb_stride;
+                if (cpos + 24u > rdef_len) break;
+                const uint32_t var_count = read_u32_le(rdef_body + cpos + 4u);
+                const uint32_t var_off   = read_u32_le(rdef_body + cpos + 8u);
+                if (var_count > 32u) continue;
+                for (uint32_t vi = 0; vi < var_count; ++vi) {
+                    const uint64_t vpos = static_cast<uint64_t>(var_off) + static_cast<uint64_t>(vi) * var_stride;
+                    if (vpos + 12u > rdef_len) break;
+                    const uint32_t vname_off = read_u32_le(rdef_body + vpos + 0u);
+                    const uint32_t start_off = read_u32_le(rdef_body + vpos + 4u);
+                    if (vname_off >= rdef_len || (start_off & 3u) != 0u || start_off >= 32u) continue;
+                    const char *vname = reinterpret_cast<const char *>(rdef_body + vname_off);
+                    const size_t max_len = rdef_len - vname_off;
+                    const size_t vlen = strnlen(vname, max_len);
+                    if (vlen == max_len) continue; // not null-terminated within chunk
+                    if (std::strcmp(vname, "paper_white_nits") == 0 || std::strcmp(vname, "paper_white") == 0) {
+                        out_pw_word = static_cast<uint8_t>(start_off / 4u);
+                    } else if (std::strcmp(vname, "flags") == 0) {
+                        out_flags_word = static_cast<uint8_t>(start_off / 4u);
+                    }
+                }
+            }
+        }
+    }
+    return true;
 }
 
 // Lightweight, bounds-checked LLVM 3.7 DXIL bitcode analyzer:
@@ -1082,6 +1180,7 @@ void apply_hdr_colorspace(reshade::api::swapchain *swapchain, const char *reason
             HRESULT hr_priv = E_FAIL;
             if (SUCCEEDED(hr_set)) {
                 g_hdr_applied.store(true, std::memory_order_relaxed);
+                g_last_sc_is_pq.store(target_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, std::memory_order_relaxed);
                 hr_priv = sc3->SetPrivateData(kReShadeColorSpaceGuid, sizeof(target_cs), &target_cs);
             }
             const auto rs_cs = swapchain->get_color_space();
@@ -1138,9 +1237,11 @@ void apply_hdr_colorspace(reshade::api::swapchain *swapchain, const char *reason
             }
             if (native_hdr_active) {
                 g_hdr_applied.store(true, std::memory_order_relaxed);
+                g_last_sc_is_pq.store(rs_cs == reshade::api::color_space::hdr10_pq, std::memory_order_relaxed);
                 log_info("(%s) SwapChain %ux%u fmt=%d -> Native HDR already active (ReShade cs=%u); keeping host color space",
                          reason, desc.Width, desc.Height, static_cast<int>(desc.Format), static_cast<unsigned>(rs_cs));
             } else if (g_hdr_applied.exchange(false, std::memory_order_relaxed)) {
+                g_last_sc_is_pq.store(false, std::memory_order_relaxed);
                 DXGI_COLOR_SPACE_TYPE sdr_cs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
                 HRESULT hr_set = sc3->SetColorSpace1(sdr_cs);
                 if (SUCCEEDED(hr_set)) {
@@ -1154,6 +1255,7 @@ void apply_hdr_colorspace(reshade::api::swapchain *swapchain, const char *reason
                 log_info("(%s) SwapChain %ux%u fmt=%d -> Restored SDR color space (hr=0x%08X) & cleared HDR metadata",
                          reason, desc.Width, desc.Height, static_cast<int>(desc.Format), static_cast<unsigned>(hr_set));
             } else {
+                g_last_sc_is_pq.store(false, std::memory_order_relaxed);
                 log_info("(%s) SwapChain %ux%u fmt=%d (SDR format or HDR disabled, no HDR colorspace set)",
                          reason, desc.Width, desc.Height, static_cast<int>(desc.Format));
             }
@@ -1172,7 +1274,8 @@ void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize) {
 void on_present(reshade::api::command_queue *, reshade::api::swapchain *, const reshade::api::rect *, const reshade::api::rect *, uint32_t, const reshade::api::rect *) {
     const bool synced = g_hdr_applied.load(std::memory_order_relaxed) &&
                         g_pq_pso_count.load(std::memory_order_relaxed) > 0u &&
-                        g_ui_pso_count.load(std::memory_order_relaxed) > 0u;
+                        (g_ui_pso_count.load(std::memory_order_relaxed) > 0u ||
+                         g_planes_ui_draw_count.load(std::memory_order_relaxed) > 0u);
     g_ui_synced_frame.store(synced, std::memory_order_relaxed);
 }
 
@@ -1303,16 +1406,63 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
     if (!device || device->get_api() != reshade::api::device_api::d3d12) return;
     if (layout.handle == 0 || !params) return;
 
+    constexpr uint32_t kPixelBit = static_cast<uint32_t>(reshade::api::shader_stage::pixel);
+    uint32_t planes_pc_idx = UINT32_MAX;
+    uint32_t planes_pc_words = 0;
+    bool planes_has_t0 = false;
+
     for (uint32_t i = 0; i < param_count; ++i) {
         const auto &p = params[i];
-        if (p.type == reshade::api::pipeline_layout_param_type::push_constants &&
-            p.push_constants.dx_register_index == 13 &&
-            p.push_constants.dx_register_space == 50 &&
-            p.push_constants.count >= static_cast<uint32_t>(kShaderDataWords)) {
-            std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
-            g_layout_param_index[layout.handle] = i;
-            return;
+        if (p.type == reshade::api::pipeline_layout_param_type::push_constants) {
+            if (p.push_constants.dx_register_index == 13 &&
+                p.push_constants.dx_register_space == 50 &&
+                p.push_constants.count >= static_cast<uint32_t>(kShaderDataWords)) {
+                std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
+                g_layout_param_index[layout.handle] = i;
+                return;
+            }
+            if ((static_cast<uint32_t>(p.push_constants.visibility) & kPixelBit) != 0u &&
+                p.push_constants.dx_register_index == 0u &&
+                p.push_constants.dx_register_space == 0u &&
+                p.push_constants.count >= 2u && p.push_constants.count <= 8u) {
+                planes_pc_idx = i;
+                planes_pc_words = p.push_constants.count;
+            }
+        } else if (p.type == reshade::api::pipeline_layout_param_type::push_descriptors) {
+            if ((static_cast<uint32_t>(p.push_descriptors.visibility) & kPixelBit) != 0u &&
+                p.push_descriptors.type == reshade::api::descriptor_type::shader_resource_view &&
+                p.push_descriptors.dx_register_index == 0u && p.push_descriptors.dx_register_space == 0u &&
+                p.push_descriptors.count == 1u) {
+                planes_has_t0 = true;
+            }
+        } else if (p.type == reshade::api::pipeline_layout_param_type::descriptor_table_with_flags ||
+                   p.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges_and_flags) {
+            const uint32_t rc = p.descriptor_table_with_flags.count;
+            const auto *r = p.descriptor_table_with_flags.ranges;
+            for (uint32_t j = 0; j < rc && r; ++j) {
+                if ((static_cast<uint32_t>(r[j].visibility) & kPixelBit) != 0u &&
+                    r[j].static_samplers == nullptr &&
+                    r[j].type == reshade::api::descriptor_type::shader_resource_view &&
+                    r[j].dx_register_index == 0u && r[j].dx_register_space == 0u && r[j].count == 1u) {
+                    planes_has_t0 = true;
+                }
+            }
+        } else if (p.type == reshade::api::pipeline_layout_param_type::descriptor_table) {
+            const uint32_t rc = p.descriptor_table.count;
+            const auto *r = p.descriptor_table.ranges;
+            for (uint32_t j = 0; j < rc && r; ++j) {
+                if ((static_cast<uint32_t>(r[j].visibility) & kPixelBit) != 0u &&
+                    r[j].type == reshade::api::descriptor_type::shader_resource_view &&
+                    r[j].dx_register_index == 0u && r[j].dx_register_space == 0u && r[j].count == 1u) {
+                    planes_has_t0 = true;
+                }
+            }
         }
+    }
+
+    if (param_count <= 6u && planes_has_t0 && planes_pc_idx != UINT32_MAX) {
+        std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
+        g_planes_layout_info[layout.handle] = PlanesLayoutInfo{planes_pc_idx, planes_pc_words};
     }
 }
 
@@ -1320,6 +1470,7 @@ void on_destroy_pipeline_layout(reshade::api::device *, reshade::api::pipeline_l
     if (layout.handle == 0) return;
     std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
     g_layout_param_index.erase(layout.handle);
+    g_planes_layout_info.erase(layout.handle);
 }
 
 void select_composite_dxil(uint8_t variant_flags, const void *&out_code, size_t &out_size) {
@@ -1505,7 +1656,7 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
     return false;
 }
 
-void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layout layout, uint32_t, const reshade::api::pipeline_subobject *, reshade::api::pipeline pipeline) {
+void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layout layout, uint32_t subobject_count, const reshade::api::pipeline_subobject *subobjects, reshade::api::pipeline pipeline) {
     if (!device || device->get_api() != reshade::api::device_api::d3d12) return;
     if (tl_replaced_param_index != UINT32_MAX && pipeline.handle != 0) {
         const uint8_t kind = tl_replaced_kind;
@@ -1527,6 +1678,8 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 g_renodx_psos[slot].layout_handle.store(layout.handle, std::memory_order_relaxed);
                 g_renodx_psos[slot].param_index.store(param_idx, std::memory_order_relaxed);
                 g_renodx_psos[slot].kind.store(kind, std::memory_order_relaxed);
+                g_renodx_psos[slot].pw_word.store(1u, std::memory_order_relaxed);
+                g_renodx_psos[slot].flags_word.store(2u, std::memory_order_relaxed);
                 g_renodx_psos[slot].pipeline_handle.store(pipeline.handle, std::memory_order_release);
                 if (slot == hw) {
                     g_renodx_pso_highwater.store(hw + 1, std::memory_order_release);
@@ -1553,6 +1706,65 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
         } else {
             log_warn("RenoDX tracked PSO table full (%zu slots); could not register handle=0x%llX",
                      kMaxTrackedPsos, static_cast<unsigned long long>(pipeline.handle));
+        }
+    } else if (pipeline.handle != 0 && subobjects && g_enable_tonemapper_hook.load(std::memory_order_relaxed) != 0) {
+        // Check for larp's 2-plane host HDR UI compositor PSO (planes.rs, blend_enable[0] == true)
+        PlanesLayoutInfo pinfo{};
+        bool is_planes_layout = false;
+        {
+            std::shared_lock<std::shared_mutex> lock(g_layout_mutex);
+            auto it = g_planes_layout_info.find(layout.handle);
+            if (it != g_planes_layout_info.end()) {
+                pinfo = it->second;
+                is_planes_layout = true;
+            }
+        }
+        if (is_planes_layout) {
+            const reshade::api::shader_desc *ps_desc = nullptr;
+            bool blend_on = false;
+            for (uint32_t i = 0; i < subobject_count; ++i) {
+                if (subobjects[i].type == reshade::api::pipeline_subobject_type::pixel_shader && subobjects[i].data) {
+                    ps_desc = static_cast<const reshade::api::shader_desc *>(subobjects[i].data);
+                } else if (subobjects[i].type == reshade::api::pipeline_subobject_type::blend_state && subobjects[i].data) {
+                    const auto *bd = static_cast<const reshade::api::blend_desc *>(subobjects[i].data);
+                    blend_on = bd->blend_enable[0];
+                }
+            }
+            uint8_t pw_word = 1u, flags_word = 2u;
+            if (blend_on && ps_desc && ps_desc->code &&
+                matches_larp_planes_ps(ps_desc->code, ps_desc->code_size, pw_word, flags_word) &&
+                pw_word < pinfo.word_count && flags_word < pinfo.word_count && pw_word != flags_word) {
+                bool stored = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_pso_write_mutex);
+                    const uint32_t hw = g_renodx_pso_highwater.load(std::memory_order_relaxed);
+                    uint32_t slot = hw;
+                    for (uint32_t i = 0; i < hw; ++i) {
+                        if (g_renodx_psos[i].pipeline_handle.load(std::memory_order_relaxed) == 0) {
+                            slot = i;
+                            break;
+                        }
+                    }
+                    if (slot < kMaxTrackedPsos) {
+                        g_renodx_psos[slot].layout_handle.store(layout.handle, std::memory_order_relaxed);
+                        g_renodx_psos[slot].param_index.store(pinfo.param_index, std::memory_order_relaxed);
+                        g_renodx_psos[slot].kind.store(kShaderLarpPlanesUi, std::memory_order_relaxed);
+                        g_renodx_psos[slot].pw_word.store(pw_word, std::memory_order_relaxed);
+                        g_renodx_psos[slot].flags_word.store(flags_word, std::memory_order_relaxed);
+                        g_renodx_psos[slot].pipeline_handle.store(pipeline.handle, std::memory_order_release);
+                        if (slot == hw) {
+                            g_renodx_pso_highwater.store(hw + 1, std::memory_order_release);
+                        }
+                        g_planes_ui_pso_count.fetch_add(1, std::memory_order_relaxed);
+                        stored = true;
+                    }
+                }
+                if (stored) {
+                    log_info("Hooked 2-plane HDR UI compositor PSO (handle=0x%llX, root_param=%u, pw_word=%u, flags_word=%u)",
+                             static_cast<unsigned long long>(pipeline.handle),
+                             pinfo.param_index, static_cast<unsigned>(pw_word), static_cast<unsigned>(flags_word));
+                }
+            }
         }
     }
     tl_replaced_param_index = UINT32_MAX;
@@ -1582,6 +1794,8 @@ void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline
                 g_pq_pso_count.fetch_sub(1, std::memory_order_relaxed);
             } else if (kind == kShaderUiHdr) {
                 g_ui_pso_count.fetch_sub(1, std::memory_order_relaxed);
+            } else if (kind == kShaderLarpPlanesUi) {
+                g_planes_ui_pso_count.fetch_sub(1, std::memory_order_relaxed);
             } else {
                 g_comp_pso_count.fetch_sub(1, std::memory_order_relaxed);
             }
@@ -1632,6 +1846,17 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
             const uint32_t param_idx = g_renodx_psos[i].param_index.load(std::memory_order_relaxed);
             const uint8_t kind = g_renodx_psos[i].kind.load(std::memory_order_relaxed);
             if (cmd_list && layout.handle != 0 && param_idx != UINT32_MAX) {
+                if (kind == kShaderLarpPlanesUi) {
+                    if (st) {
+                        st->layout_handle = layout.handle;
+                        st->param_index = param_idx;
+                        st->kind = kind;
+                        st->pw_word = g_renodx_psos[i].pw_word.load(std::memory_order_relaxed);
+                        st->flags_word = g_renodx_psos[i].flags_word.load(std::memory_order_relaxed);
+                        st->active = true;
+                    }
+                    return;
+                }
                 RenoDXShaderData data = read_shader_data_lockfree();
                 data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
                 const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
@@ -1663,13 +1888,51 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
     }
 }
 
-// H4 + M1: If larp re-calls SetGraphicsRootSignature (e.g. after SetDescriptorHeaps) without re-calling SetPipelineState,
-// it always re-pushes UserData (param 0). Re-push b13/space50 immediately whenever a tracked PSO is still bound!
-void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout, uint32_t layout_param, uint32_t, uint32_t, const void *) {
+// H4 + M1:
+// 1. For our b13/space50 shaders: if larp re-calls SetGraphicsRootSignature without re-calling SetPipelineState,
+//    it re-pushes UserData (param 0); re-push b13/space50 immediately whenever a tracked PSO is still bound.
+// 2. For larp's 2-plane host UI compositor (planes.rs): live-override paper_white_nits (and enable HDR10 UI flag
+//    bit 1 if larp-hdr unlocked HDR without LARP_HDR=1) right after larp pushes [exposure_mul, paper_white_nits, flags].
+void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout, uint32_t layout_param, uint32_t first, uint32_t count, const void *values) {
     if (!cmd_list) return;
     if ((stages & reshade::api::shader_stage::pixel) == static_cast<reshade::api::shader_stage>(0)) return;
     auto *st = cmd_list->get_private_data<ActiveCmdPso>();
     if (!st || !st->active) return;
+
+    if (st->kind == kShaderLarpPlanesUi) {
+        if (tl_in_planes_override || !values || count < 2u) return;
+        if (st->layout_handle != layout.handle || layout_param != st->param_index) return;
+        if (first > st->pw_word || st->pw_word >= first + count ||
+            first > st->flags_word || st->flags_word >= first + count) return;
+        const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
+        const bool sc_is_pq = g_last_sc_is_pq.load(std::memory_order_relaxed);
+        if (!hdr_on || !sc_is_pq) return;
+
+        g_planes_ui_draw_count.fetch_add(1, std::memory_order_relaxed);
+        const auto *words = static_cast<const uint32_t *>(values);
+        const uint32_t orig_flags = words[st->flags_word - first];
+        const RenoDXShaderData data = read_shader_data_lockfree();
+
+        tl_in_planes_override = true;
+        if ((orig_flags & 2u) != 0u) {
+            // Native LARP_HDR=1 2-plane UI overlay: override paper_white_nits when user sets UI Brightness
+            if (data.flags > 0.5f && data.ui_nits > 0.5f) {
+                cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, layout_param,
+                                         st->pw_word, 1u, &data.ui_nits);
+            }
+        } else {
+            // Standalone larp-hdr HDR10 unlock without LARP_HDR=1: convert SDR UI plane to PQ & apply UI Brightness
+            const float pw = (data.flags > 0.5f && data.ui_nits > 0.5f) ? data.ui_nits : 203.0f;
+            const uint32_t new_flags = orig_flags | 2u;
+            cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, layout_param,
+                                     st->pw_word, 1u, &pw);
+            cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, layout_param,
+                                     st->flags_word, 1u, &new_flags);
+        }
+        tl_in_planes_override = false;
+        return;
+    }
+
     if (st->layout_handle == layout.handle && layout_param != st->param_index) {
         RenoDXShaderData data = read_shader_data_lockfree();
         data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
@@ -1762,10 +2025,12 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const uint64_t pq_draws = g_pq_draw_count.load(std::memory_order_relaxed);
     const uint32_t ui_psos = g_ui_pso_count.load(std::memory_order_relaxed);
     const uint64_t ui_draws = g_ui_draw_count.load(std::memory_order_relaxed);
-    const bool ui_synced = g_hdr_applied.load(std::memory_order_relaxed) && pq_psos > 0u && ui_psos > 0u;
+    const uint32_t planes_ui_psos = g_planes_ui_pso_count.load(std::memory_order_relaxed);
+    const uint64_t planes_ui_draws = g_planes_ui_draw_count.load(std::memory_order_relaxed);
+    const bool ui_synced = g_hdr_applied.load(std::memory_order_relaxed) && pq_psos > 0u && (ui_psos > 0u || planes_ui_draws > 0u);
 
     // Status Banner
-    ImGui::Text("RenoDX HDR v1.1.0 (larp-hdr.addon64)");
+    ImGui::Text("RenoDX HDR v1.1.1 (larp-hdr.addon64)");
     ImGui::Separator();
 
     if (sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
@@ -1801,13 +2066,18 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
                            "PQ Output Hook: Loaded (%u PSO)", pq_psos);
     }
 
+    if (planes_ui_draws > 0) {
+        ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
+                           "HDR UI Hook (2-Plane Compositor): ACTIVE (%u PSO, %llu draws)",
+                           planes_ui_psos, static_cast<unsigned long long>(planes_ui_draws));
+    }
     if (ui_draws > 0) {
         ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
                            "HDR UI Hook (886e627b): ACTIVE (%u PSO, %llu binds)",
                            ui_psos, static_cast<unsigned long long>(ui_draws));
-    } else if (ui_psos > 0) {
+    } else if (planes_ui_draws == 0 && (ui_psos > 0 || planes_ui_psos > 0)) {
         ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.30f, 1.0f),
-                           "HDR UI Hook: Loaded (%u PSO)", ui_psos);
+                           "HDR UI Hook: Loaded (%u 1-plane, %u 2-plane PSO)", ui_psos, planes_ui_psos);
     }
 
     ImGui::Spacing();
@@ -1883,6 +2153,9 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
                 live_changed = true;
             }
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Independent HUD/menu brightness (supports both 1-plane 4K and 2-plane 1440p/ultrawide HDR modes).");
+            }
             ImGui::SameLine();
             if (ImGui::Button("Auto##ui")) {
                 g_cfg.ui_nits = 0.0f;
@@ -2030,7 +2303,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         case DLL_PROCESS_ATTACH:
             if (!reshade::register_addon(hinst)) return FALSE;
             load_config();
-            log_info("Loaded larp-hdr RenoDX v1.1.0 (mode=%d, tm_hook=%d, tm_type=%d)",
+            log_info("Loaded larp-hdr RenoDX v1.1.1 (mode=%d, tm_hook=%d, tm_type=%d)",
                      g_cfg.mode, g_cfg.enable_tonemapper_hook, g_cfg.tone_map_type);
             install_larp_hdr_hook();
             reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);

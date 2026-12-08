@@ -11,7 +11,7 @@ A **ReShade 6.8+** add-on (`larp-hdr.addon64`) that unlocks and fixes native **H
 - **Native HDR10 / scRGB Unlock (Cross-Fork):** Dynamically locates `larp`'s `XDisplayTryEnableHdrMode` vtable via constant Xbox GDK GUIDs — no custom `larp.exe` fork required. Reports accurate Windows HDR display capabilities (preserving `0.0000` nits for OLEDs) and automatically steps aside if the host fork already enables HDR natively (`LARP_HDR=1`).
 - **ReShade HDR10 Overlay & Analysis Fix:** Configures `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` (HDR10) or `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` (scRGB) and updates ReShade's internal swapchain color space state before runtime initialization, preventing pure-black ReShade menus and enabling accurate HDR10 analysis tools.
 - **Lock-Free Pre-UI Linear AP1 Tone Mapper & OKLab/OKLCh Color Science (All 12 `PS_Composite*` Variants):** Injects a full-range LUT2-anchored HDR tone mapper, OKLab/OKLCh hue- & chroma-preserving rolloff, and wide-gamut highlight recovery into all 12 distinct post-process composite variants (`Plain`, `DM`, `NMB`, `NMBDM`, `Noise*`, `MaskedLUTs*` — restoring the title's pre-LUT film grain on `Noise` variants) via `register(b13, space50)` push constants **before** UI compositing. Uses exact hash tables plus a universal LLVM 3.7 DXIL bitcode analyzer (`DM`/`NMB`/`MaskedLUTs`/`Noise` + dynamic `heap_view_slot`) for cross-fork compatibility.
-- **Lockstep PQ Output (`6c948c6e`) & HDR UI (`886e627b`) True-Black CB1 Sync:** Bypasses the downstream Reinhard highlight shoulder across all active modes (including `Vanilla+`) and neutralizes the post-composite `0.04`-nit `black_pt` and integer-truncated `contrast_s` in lockstep across `6c948c6e` and `886e627b`, guaranteeing true `0.0000` OLED blacks and exact peak nits immune to in-game HDR intensity/black-level sliders, while adding an independent **`UI Brightness`** slider (`50–500 nits`).
+- **Lockstep PQ Output (`6c948c6e`) & Dual-Path HDR UI (`886e627b` + 2-Plane Compositor) Sync:** Bypasses the downstream Reinhard highlight shoulder across all active modes (including `Vanilla+`) and neutralizes the post-composite `0.04`-nit `black_pt` and integer-truncated `contrast_s` in lockstep, guaranteeing true `0.0000` OLED blacks and exact peak nits immune to in-game HDR intensity/black-level sliders. Adds an independent **`UI Brightness`** slider (`50–500 nits`) that works in **both** 1-plane native 4K mode (`886e627b`) and 2-plane custom-resolution / 1440p / ultrawide / Series S mode (`planes` host compositor).
 - **Live ReShade Overlay Tab (`Home` -> `RenoDX`):**
   - **Presets:** `Reference (RenoDRT)`, `Neutwo`, `Exp Rolloff`, `ACES`, `DICE`, `Vanilla+ (No Vignette)`, `Off (Vanilla)`
   - **Tone Mappers:** `Vanilla+ (Native)`, `RenoDRT (Recommended)`, `ACES Filmic`, `DICE / Frostbite`, `Reinhard`, `Neutwo (Smooth Perceptual)`, `Exponential Rolloff`
@@ -62,12 +62,12 @@ A **ReShade 6.8+** add-on (`larp-hdr.addon64`) that unlocks and fixes native **H
 ### Step 4: First Launch & In-Game Calibration
 1. Make sure **Windows HDR is ON** (`Win + Alt + B`) before launching `larp.exe`.
 2. Launch `larp.exe` and enable **HDR** in the title's Display settings.
-3. Press **`Home`** to open the ReShade overlay and switch to the **`Larp HDR`** tab (also accessible under the **Add-ons** tab).
+3. Press **`Home`** to open the ReShade overlay and switch to the **`RenoDX`** tab (also accessible under the **Add-ons** tab).
 4. Verify the status lines at the top of the `RenoDX` panel show green:
    - `Output: HDR10 (ST.2084 PQ / BT.2020)` (or `scRGB (Linear FP16)`)
    - `Pre-UI Composite Hook (all 12 variants): ACTIVE`
    - `PQ Output Hook (6c948c6e): ACTIVE [True-Black CB1 Sync]`
-   - `HDR UI Hook (886e627b): ACTIVE`
+   - `HDR UI Hook (886e627b): ACTIVE` (native 4K 1-plane) or `HDR UI Hook (2-Plane Compositor): ACTIVE` (1440p / ultrawide / custom res 2-plane)
 5. Pick a preset or tune to your display:
    - **Recommended starting point:** `Reference (RenoDRT)` (or `Neutwo` / `Exp Rolloff`), **Peak Brightness** on `Auto` (or your display's measured peak nits), **Game Brightness / Paper White** at `203 nits` (`150–300 nits` to taste), **UI Brightness** on `Auto` (or `120–200 nits`), **HDR Vignette Strength** at `0%`.
    - **OLED users:** If dark scenes appear slightly lifted, adjust **Black Floor / Flare Fix** (`0.05–0.20`) for smooth true-black rolloff without hard shadow clipping.
