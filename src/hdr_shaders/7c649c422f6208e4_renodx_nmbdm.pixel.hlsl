@@ -1091,6 +1091,15 @@ void frag_main()
         _2335 = asuint(mad(mad(_2181.x, _1402, _146), _2324, _1402));
         _2336 = asuint(mad(mad(_2181.z, _1407, _147), _2324, _1407));
     }
+    if (((rdx_strip_mask & 1u) == 0u) && (rdx_flags > 0.5f) && (rdx_ui_nits < 0.999f))
+    {
+        float rdx_gs = saturate(rdx_ui_nits);
+        float3 rdx_g = clamp(float3(_970 * _1144, _971 * _1143, _964 * _1142), 0.05f, 4.0f);
+        float3 rdx_undo = lerp(1.0f / rdx_g, float3(1.0f, 1.0f, 1.0f), rdx_gs);
+        _2335 = asuint(asfloat(_2335) * rdx_undo.r);
+        _2334 = asuint(asfloat(_2334) * rdx_undo.g);
+        _2336 = asuint(asfloat(_2336) * rdx_undo.b);
+    }
     // The dword at byte 0x5f0 of the buffer at table A +0xc0, plus its view's shift (console 0xb00, 0x155c),
     // and with it the layer of the 2-D array at A +0x2a0 both reads take (0xb48, 0x1578): once.
     bool rdx_a192_hi = (_2561 >> 31u) != 0u;

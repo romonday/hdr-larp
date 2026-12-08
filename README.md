@@ -15,7 +15,7 @@ A **ReShade 6.8+** add-on (`larp-hdr.addon64`) that unlocks and fixes native **H
 - **Live ReShade Overlay Tab (`Home` -> `RenoDX`):**
   - **Presets:** `Reference (RenoDRT)`, `Neutwo`, `Exp Rolloff`, `ACES`, `DICE`, `Vanilla+ (No Vignette)`, `Off (Vanilla)`
   - **Tone Mappers:** `Vanilla+ (Native)`, `RenoDRT (Recommended)`, `ACES Filmic`, `DICE / Frostbite`, `Reinhard`, `Neutwo (Smooth Perceptual)`, `Exponential Rolloff`
-  - **Independent Brightness & Curve Controls:** `Peak Brightness`, `Game Brightness / Paper White`, `UI Brightness`, `Shoulder Start`, `White Clip`, `HDR Vignette Strength`, `Color Grade Strength (LUT)`
+  - **Independent Brightness & Curve Controls:** `Peak Brightness`, `Game Brightness / Paper White`, `UI Brightness`, `Shoulder Start`, `White Clip`, `HDR Vignette Strength`, `Screen Gradient (Dark Edges)`, `Color Grade Strength (LUT)`
   - **OKLab / OKLCh Grading Controls:** Exposure, Highlights, Shadows, Contrast, Saturation (OKLab), Highlight Saturation (OKLab), Blowout/Dechroma (OKLab), Hue Correction (OKLCh), Black Floor / Flare Fix (auto-saved to `larp-hdr.ini`)
 
 ---

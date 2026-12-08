@@ -1,4 +1,4 @@
-// larp-hdr.addon64 v1.2.0 - RenoDX HDR Add-on for larp (ReShade 6+)
+// larp-hdr.addon64 v1.2.1 - RenoDX HDR Add-on for larp (ReShade 6+)
 // - Unlocks native HDR10 / scRGB presentation on larp-based builds and forks
 //   via Xbox GDK HDR GUID discovery + DXGI SetColorSpace1 (steps aside if LARP_HDR=1 is active).
 // - Injects a true pre-UI linear AP1 RenoDX tone mapper + OKLab/OKLCh color science + full-range
@@ -130,7 +130,8 @@ struct Config {
     float flare = 0.0f;
     float hue_correction = 0.75f;       // OKLCh hue preservation (0.75 = <1.5 deg hue error on bright sunsets)
     float color_grade_strength = 1.0f;
-    float vignette_strength = 0.0f;     // Default 0.0 in Reference preset to eliminate arched HDR vignette
+    float vignette_strength = 0.0f;         // Default 0.0 in Reference preset to eliminate radial HDR vignettes
+    float screen_gradient_strength = 0.0f;  // Default 0.0 = remove timecycle dark-edge screen gradient (bilateral-grid-safe)
 };
 
 struct DisplayCaps {
@@ -215,6 +216,7 @@ std::atomic<uint32_t> g_detected_heap_view_slot{606783u};
 std::atomic<bool>     g_host_no_gradient{false};
 std::atomic<bool>     g_host_no_overlay{false};
 std::atomic<bool>     g_host_no_vignette{false};
+std::atomic<float>    g_screen_gradient_strength{0.0f};
 
 // Thread-local staging buffers for create_pipeline_layout & create_pipeline -> init_pipeline
 thread_local std::vector<reshade::api::pipeline_layout_param> tl_layout_params;
@@ -738,6 +740,7 @@ RenoDXShaderData compute_shader_data(const Config &cfg, const DisplayCaps &caps)
 }
 
 void publish_shader_data_from(const Config &cfg, const DisplayCaps &caps) {
+    g_screen_gradient_strength.store(std::clamp(cfg.screen_gradient_strength, 0.0f, 1.0f), std::memory_order_relaxed);
     const RenoDXShaderData d = compute_shader_data(cfg, caps);
     uint32_t words[kShaderDataWords];
     static_assert(sizeof(words) == sizeof(RenoDXShaderData), "word array must match RenoDXShaderData");
@@ -816,6 +819,7 @@ void save_config_to_ini(const Config &c) {
     write_ini_float(ini.c_str(), L"RenoDX", L"HueCorrection", c.hue_correction);
     write_ini_float(ini.c_str(), L"RenoDX", L"ColorGradeStrength", c.color_grade_strength);
     write_ini_float(ini.c_str(), L"RenoDX", L"VignetteStrength", c.vignette_strength);
+    write_ini_float(ini.c_str(), L"RenoDX", L"ScreenGradientStrength", c.screen_gradient_strength);
 }
 
 bool env_flag_on(const wchar_t *name) {
@@ -887,6 +891,7 @@ void load_config() {
             g_cfg.hue_correction = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"HueCorrection", 0.75f), 0.0f, 1.0f);
             g_cfg.color_grade_strength = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"ColorGradeStrength", 1.0f), 0.0f, 1.0f);
             g_cfg.vignette_strength = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"VignetteStrength", 0.0f), 0.0f, 1.0f);
+            g_cfg.screen_gradient_strength = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"ScreenGradientStrength", 0.0f), 0.0f, 1.0f);
             copy = g_cfg;
         }
         g_enable_tonemapper_hook.store(copy.enable_tonemapper_hook, std::memory_order_relaxed);
@@ -1923,10 +1928,13 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
                 RenoDXShaderData data = read_shader_data_lockfree();
                 data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
                 const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
-                if (!hdr_on) data.ui_nits = 0.0f;
-                data.ui_flags = (kind == kShaderComposite)
-                                    ? composite_strip_flags_float()
-                                    : ((hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f);
+                if (kind == kShaderComposite) {
+                    data.ui_nits = g_screen_gradient_strength.load(std::memory_order_relaxed);
+                    data.ui_flags = composite_strip_flags_float();
+                } else {
+                    if (!hdr_on) data.ui_nits = 0.0f;
+                    data.ui_flags = (hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
+                }
                 cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, param_idx, 0,
                                          static_cast<uint32_t>(kShaderDataWords), &data);
                 if (st) {
@@ -2016,10 +2024,13 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
         RenoDXShaderData data = read_shader_data_lockfree();
         data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
         const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
-        if (!hdr_on) data.ui_nits = 0.0f;
-        data.ui_flags = (st->kind == kShaderComposite)
-                            ? composite_strip_flags_float()
-                            : ((hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f);
+        if (st->kind == kShaderComposite) {
+            data.ui_nits = g_screen_gradient_strength.load(std::memory_order_relaxed);
+            data.ui_flags = composite_strip_flags_float();
+        } else {
+            if (!hdr_on) data.ui_nits = 0.0f;
+            data.ui_flags = (hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
+        }
         cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, st->param_index, 0,
                                  static_cast<uint32_t>(kShaderDataWords), &data);
     }
@@ -2052,6 +2063,7 @@ void apply_preset(Config &c, int preset_id) {
     c.flare = 0.0f;
     c.hue_correction = 0.75f;
     c.color_grade_strength = 1.0f;
+    c.screen_gradient_strength = 0.0f;
     switch (preset_id) {
         case 0: // Reference (RenoDRT)
             c.tone_map_type = 1;
@@ -2082,6 +2094,7 @@ void apply_preset(Config &c, int preset_id) {
             c.enabled = 0;
             c.tone_map_type = 0;
             c.vignette_strength = 1.0f;
+            c.screen_gradient_strength = 1.0f;
             break;
     }
 }
@@ -2111,7 +2124,7 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const bool ui_synced = g_hdr_applied.load(std::memory_order_relaxed) && pq_psos > 0u && (ui_psos > 0u || planes_ui_draws > 0u);
 
     // Status Banner
-    ImGui::Text("RenoDX HDR v1.2.0 (larp-hdr.addon64)");
+    ImGui::Text("RenoDX HDR v1.2.1 (larp-hdr.addon64)");
     ImGui::Separator();
 
     if (sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
@@ -2293,7 +2306,17 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
             }
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Controls both pre-tonemap and post-tonemap Reinhard HDR vignettes.\n0%% removes edge darkening completely; 100%% is stock.");
+                ImGui::SetTooltip("Controls both pre-tonemap and post-tonemap Reinhard HDR radial vignettes.\n0%% removes radial vignettes completely; 100%% is stock.");
+            }
+
+            float grad_pct = g_cfg.screen_gradient_strength * 100.0f;
+            if (ImGui::SliderFloat("Screen Gradient (Dark Edges)", &grad_pct, 0.0f, 100.0f, "%.0f%%")) {
+                g_cfg.screen_gradient_strength = grad_pct * 0.01f;
+                live_changed = true;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Controls the timecycle top/bottom/side dark-edge screen gradient (postfx_grad_*).\n0%% removes dark edges safely without bilateral-grid block halos; 100%% is stock.");
             }
 
             float cg_pct = g_cfg.color_grade_strength * 100.0f;
@@ -2395,7 +2418,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         case DLL_PROCESS_ATTACH:
             if (!reshade::register_addon(hinst)) return FALSE;
             load_config();
-            log_info("Loaded larp-hdr RenoDX v1.2.0 (mode=%d, tm_hook=%d, tm_type=%d)",
+            log_info("Loaded larp-hdr RenoDX v1.2.1 (mode=%d, tm_hook=%d, tm_type=%d)",
                      g_cfg.mode, g_cfg.enable_tonemapper_hook, g_cfg.tone_map_type);
             install_larp_hdr_hook();
             reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);

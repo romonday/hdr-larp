@@ -620,6 +620,26 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool, has_noi
         1,
     )
 
+    # 5a. Bilateral-grid-safe Screen Gradient ("Dark Edges", 0x290..0x2d0) slider via rdx_ui_nits (unused in PS_Composite).
+    # Keeps _1412 matched to CS_ComputeLuminanceBilateralGrid (avoiding sky/tree block halos) while undoing the
+    # per-channel screen gradient on _2335 (R), _2334 (G), _2336 (B) before local exposure, bloom, and tonemapping.
+    anchor_grad_undo = "        _2336 = asuint(mad(mad(_2181.z, _1407, _147), _2324, _1407));\n    }"
+    assert anchor_grad_undo in src, "anchor_grad_undo not found"
+    src = src.replace(
+        anchor_grad_undo,
+        anchor_grad_undo + """
+    if (((rdx_strip_mask & 1u) == 0u) && (rdx_flags > 0.5f) && (rdx_ui_nits < 0.999f))
+    {
+        float rdx_gs = saturate(rdx_ui_nits);
+        float3 rdx_g = clamp(float3(_970 * _1144, _971 * _1143, _964 * _1142), 0.05f, 4.0f);
+        float3 rdx_undo = lerp(1.0f / rdx_g, float3(1.0f, 1.0f, 1.0f), rdx_gs);
+        _2335 = asuint(asfloat(_2335) * rdx_undo.r);
+        _2334 = asuint(asfloat(_2334) * rdx_undo.g);
+        _2336 = asuint(asfloat(_2336) * rdx_undo.b);
+    }""",
+        1,
+    )
+
     # 5b. For MaskedLUTs variants (v8..v11): restore all 6 regional/cutscene/interior masked 3D LUTs
     if has_mlut:
         ml_uv = "rdx_dm_uv" if has_dm else "float2(TEXCOORD.x, TEXCOORD.y)"
