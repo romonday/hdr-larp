@@ -1,4 +1,4 @@
-// larp-hdr.addon64 v1.1.1 - RenoDX HDR Add-on for larp (ReShade 6+)
+// larp-hdr.addon64 v1.2.0 - RenoDX HDR Add-on for larp (ReShade 6+)
 // - Unlocks native HDR10 / scRGB presentation on larp-based builds and forks
 //   via Xbox GDK HDR GUID discovery + DXGI SetColorSpace1 (steps aside if LARP_HDR=1 is active).
 // - Injects a true pre-UI linear AP1 RenoDX tone mapper + OKLab/OKLCh color science + full-range
@@ -96,10 +96,11 @@ struct RenoDXShaderData {
 static_assert(sizeof(RenoDXShaderData) == 20 * sizeof(float), "RenoDXShaderData must be 20 floats");
 
 enum ShaderKind : uint8_t {
-    kShaderComposite    = 0,
-    kShaderPqOutput     = 1,
-    kShaderUiHdr        = 2,
-    kShaderLarpPlanesUi = 3,
+    kShaderComposite      = 0,
+    kShaderPqOutput       = 1,
+    kShaderUiHdr          = 2,
+    kShaderLarpPlanesUi   = 3,
+    kShaderLarpPlanesBase = 4,
 };
 
 struct Config {
@@ -211,6 +212,9 @@ std::atomic<uint64_t> g_pq_draw_count{0};
 std::atomic<uint64_t> g_ui_draw_count{0};
 std::atomic<uint64_t> g_planes_ui_draw_count{0};
 std::atomic<uint32_t> g_detected_heap_view_slot{606783u};
+std::atomic<bool>     g_host_no_gradient{false};
+std::atomic<bool>     g_host_no_overlay{false};
+std::atomic<bool>     g_host_no_vignette{false};
 
 // Thread-local staging buffers for create_pipeline_layout & create_pipeline -> init_pipeline
 thread_local std::vector<reshade::api::pipeline_layout_param> tl_layout_params;
@@ -363,8 +367,10 @@ bool matches_larp_planes_ps(const void *code, size_t code_size, uint8_t &out_pw_
 }
 
 // Lightweight, bounds-checked LLVM 3.7 DXIL bitcode analyzer:
-// - Verifies PS_Composite unique table offsets (576, 992, 1216, 1248, 1280, 1344) -> 0 false positives on any fork
-// - Detects exact DM (+960: add_960 >= 2), NMB (+320), MaskedLUTs (+1088), and Noise (+608: add_608 >= 2) flags
+// - Verifies PS_Composite unique table/CB offsets (1296, 992, 1216, 1248, 1280, 1344) -> 0 false positives on any fork,
+//   including when LARP_NO_VIGNETTE / LARP_NO_SCREEN_GRADIENT / LARP_NO_SCREEN_OVERLAY / LARP_NO_DOF are active.
+// - Detects exact DM (+960: add_960 >= 2), NMB (+320), MaskedLUTs (+1088), Noise (+96: add_96 >= 2),
+//   and host-stripped PostFX passes (vignette 576, screen gradient 656/720, screen overlay 1168).
 // - Extracts the host fork's exact heap_view_slot (constant in [100000..999998], e.g. 606783)
 struct DxilAnalysis {
     bool parsed = false;
@@ -373,6 +379,9 @@ struct DxilAnalysis {
     bool has_nmb = false;
     bool has_mlut = false;
     bool has_noise = false;
+    bool has_vig_const = false;
+    bool has_grad_const = false;
+    bool has_overlay_const = false;
     uint32_t heap_view_slot = 0;
 };
 
@@ -456,7 +465,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     DxilBitReader r{bc, bc_sz * 8u, 0, false};
     std::unordered_map<uint32_t, std::vector<std::vector<BcAbbrevOp>>> block_info_abbrevs;
 
-    uint32_t comp_mask = 0; // bits 0..5 for 576, 992, 1216, 1248, 1280, 1344
+    uint32_t comp_mask = 0; // bits 0..5 for 1296, 992, 1216, 1248, 1280, 1344
     uint32_t hv_candidate = 0;
     uint32_t hv_count = 0;
     int64_t val_idx = 0;
@@ -594,7 +603,10 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             else if (sv == 1088) out.has_mlut = true;
                             else if (sv == 960 && id_960 < 0 && !in_fn) id_960 = val_idx;
                             else if (sv == 96 && id_96 < 0 && !in_fn) id_96 = val_idx;
-                            else if (sv == 576) comp_mask |= 1u << 0;
+                            else if (sv == 576) out.has_vig_const = true;
+                            else if (sv == 656 || sv == 720) out.has_grad_const = true;
+                            else if (sv == 1168) out.has_overlay_const = true;
+                            else if (sv == 1296) comp_mask |= 1u << 0;
                             else if (sv == 992) comp_mask |= 1u << 1;
                             else if (sv == 1216) comp_mask |= 1u << 2;
                             else if (sv == 1248) comp_mask |= 1u << 3;
@@ -806,7 +818,37 @@ void save_config_to_ini(const Config &c) {
     write_ini_float(ini.c_str(), L"RenoDX", L"VignetteStrength", c.vignette_strength);
 }
 
+bool env_flag_on(const wchar_t *name) {
+    wchar_t buf[16] = {};
+    DWORD n = GetEnvironmentVariableW(name, buf, 16);
+    if (n == 0 || n >= 16) return false;
+    const wchar_t *p = buf;
+    while (*p == L' ' || *p == L'\t') ++p;
+    return (*p == L'1') && (p[1] == L'\0' || p[1] == L' ' || p[1] == L'\t');
+}
+
+float composite_strip_flags_float() {
+    uint32_t mask = 0;
+    if (g_host_no_gradient.load(std::memory_order_relaxed)) mask |= 1u;
+    if (g_host_no_overlay.load(std::memory_order_relaxed))  mask |= 2u;
+    if (g_host_no_vignette.load(std::memory_order_relaxed)) mask |= 4u;
+    return static_cast<float>(mask);
+}
+
+void detect_host_postfx_env() {
+    if (env_flag_on(L"LARP_NO_SCREEN_GRADIENT") || env_flag_on(L"DARNER_NO_SCREEN_GRADIENT")) {
+        g_host_no_gradient.store(true, std::memory_order_relaxed);
+    }
+    if (env_flag_on(L"LARP_NO_SCREEN_OVERLAY") || env_flag_on(L"DARNER_NO_SCREEN_OVERLAY")) {
+        g_host_no_overlay.store(true, std::memory_order_relaxed);
+    }
+    if (env_flag_on(L"LARP_NO_VIGNETTE") || env_flag_on(L"DARNER_NO_VIGNETTE")) {
+        g_host_no_vignette.store(true, std::memory_order_relaxed);
+    }
+}
+
 void load_config() {
+    detect_host_postfx_env();
     Config copy{};
     bool write_default = false;
     {
@@ -1611,14 +1653,29 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
 
         if (!matched) return false;
 
-        // Also detect host heap_view_slot from PQ or UI shaders
-        if (kind == kShaderPqOutput || kind == kShaderUiHdr) {
+        // Also detect host heap_view_slot and host-stripped PostFX passes (NoGrad/NoOverlay/NoVig)
+        if (kind == kShaderPqOutput || kind == kShaderUiHdr || kind == kShaderComposite) {
             const DxilAnalysis dx = analyze_ps_dxil(shader->code, sz);
-            if (dx.parsed && dx.heap_view_slot != 0u) {
-                const uint32_t prev = g_detected_heap_view_slot.exchange(dx.heap_view_slot, std::memory_order_relaxed);
-                if (prev != dx.heap_view_slot) {
-                    log_info("Auto-detected host heap_view_slot=%u from %s shader (was %u)",
-                             dx.heap_view_slot, kind == kShaderPqOutput ? "PQ" : "UI", prev);
+            if (dx.parsed) {
+                if (dx.heap_view_slot != 0u) {
+                    const uint32_t prev = g_detected_heap_view_slot.exchange(dx.heap_view_slot, std::memory_order_relaxed);
+                    if (prev != dx.heap_view_slot) {
+                        log_info("Auto-detected host heap_view_slot=%u from %s shader (was %u)",
+                                 dx.heap_view_slot,
+                                 kind == kShaderPqOutput ? "PQ" : (kind == kShaderUiHdr ? "UI" : "Composite"),
+                                 prev);
+                    }
+                }
+                if (kind == kShaderComposite && dx.has_comp_sig) {
+                    if (!dx.has_grad_const && !g_host_no_gradient.exchange(true, std::memory_order_relaxed)) {
+                        log_info("Auto-detected host LARP_NO_SCREEN_GRADIENT in PS_Composite; preserving screen-gradient strip.");
+                    }
+                    if (!dx.has_overlay_const && !g_host_no_overlay.exchange(true, std::memory_order_relaxed)) {
+                        log_info("Auto-detected host LARP_NO_SCREEN_OVERLAY in PS_Composite; preserving screen-overlay strip.");
+                    }
+                    if (!dx.has_vig_const && !g_host_no_vignette.exchange(true, std::memory_order_relaxed)) {
+                        log_info("Auto-detected host LARP_NO_VIGNETTE in PS_Composite; preserving vignette strip.");
+                    }
                 }
             }
         }
@@ -1731,9 +1788,10 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 }
             }
             uint8_t pw_word = 1u, flags_word = 2u;
-            if (blend_on && ps_desc && ps_desc->code &&
+            if (ps_desc && ps_desc->code &&
                 matches_larp_planes_ps(ps_desc->code, ps_desc->code_size, pw_word, flags_word) &&
                 pw_word < pinfo.word_count && flags_word < pinfo.word_count && pw_word != flags_word) {
+                const uint8_t pkind = blend_on ? kShaderLarpPlanesUi : kShaderLarpPlanesBase;
                 bool stored = false;
                 {
                     std::lock_guard<std::mutex> lock(g_pso_write_mutex);
@@ -1748,19 +1806,22 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                     if (slot < kMaxTrackedPsos) {
                         g_renodx_psos[slot].layout_handle.store(layout.handle, std::memory_order_relaxed);
                         g_renodx_psos[slot].param_index.store(pinfo.param_index, std::memory_order_relaxed);
-                        g_renodx_psos[slot].kind.store(kShaderLarpPlanesUi, std::memory_order_relaxed);
+                        g_renodx_psos[slot].kind.store(pkind, std::memory_order_relaxed);
                         g_renodx_psos[slot].pw_word.store(pw_word, std::memory_order_relaxed);
                         g_renodx_psos[slot].flags_word.store(flags_word, std::memory_order_relaxed);
                         g_renodx_psos[slot].pipeline_handle.store(pipeline.handle, std::memory_order_release);
                         if (slot == hw) {
                             g_renodx_pso_highwater.store(hw + 1, std::memory_order_release);
                         }
-                        g_planes_ui_pso_count.fetch_add(1, std::memory_order_relaxed);
+                        if (blend_on) {
+                            g_planes_ui_pso_count.fetch_add(1, std::memory_order_relaxed);
+                        }
                         stored = true;
                     }
                 }
                 if (stored) {
-                    log_info("Hooked 2-plane HDR UI compositor PSO (handle=0x%llX, root_param=%u, pw_word=%u, flags_word=%u)",
+                    log_info("Hooked host %s compositor PSO (handle=0x%llX, root_param=%u, pw_word=%u, flags_word=%u)",
+                             blend_on ? "2-plane HDR UI" : "base-plane HDR",
                              static_cast<unsigned long long>(pipeline.handle),
                              pinfo.param_index, static_cast<unsigned>(pw_word), static_cast<unsigned>(flags_word));
                 }
@@ -1796,6 +1857,8 @@ void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline
                 g_ui_pso_count.fetch_sub(1, std::memory_order_relaxed);
             } else if (kind == kShaderLarpPlanesUi) {
                 g_planes_ui_pso_count.fetch_sub(1, std::memory_order_relaxed);
+            } else if (kind == kShaderLarpPlanesBase) {
+                // No separate counter
             } else {
                 g_comp_pso_count.fetch_sub(1, std::memory_order_relaxed);
             }
@@ -1846,7 +1909,7 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
             const uint32_t param_idx = g_renodx_psos[i].param_index.load(std::memory_order_relaxed);
             const uint8_t kind = g_renodx_psos[i].kind.load(std::memory_order_relaxed);
             if (cmd_list && layout.handle != 0 && param_idx != UINT32_MAX) {
-                if (kind == kShaderLarpPlanesUi) {
+                if (kind == kShaderLarpPlanesUi || kind == kShaderLarpPlanesBase) {
                     if (st) {
                         st->layout_handle = layout.handle;
                         st->param_index = param_idx;
@@ -1861,7 +1924,9 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
                 data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
                 const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
                 if (!hdr_on) data.ui_nits = 0.0f;
-                data.ui_flags = (hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
+                data.ui_flags = (kind == kShaderComposite)
+                                    ? composite_strip_flags_float()
+                                    : ((hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f);
                 cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, param_idx, 0,
                                          static_cast<uint32_t>(kShaderDataWords), &data);
                 if (st) {
@@ -1899,7 +1964,7 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
     auto *st = cmd_list->get_private_data<ActiveCmdPso>();
     if (!st || !st->active) return;
 
-    if (st->kind == kShaderLarpPlanesUi) {
+    if (st->kind == kShaderLarpPlanesUi || st->kind == kShaderLarpPlanesBase) {
         if (tl_in_planes_override || !values || count < 2u) return;
         if (st->layout_handle != layout.handle || layout_param != st->param_index) return;
         if (first > st->pw_word || st->pw_word >= first + count ||
@@ -1908,9 +1973,23 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
         const bool sc_is_pq = g_last_sc_is_pq.load(std::memory_order_relaxed);
         if (!hdr_on || !sc_is_pq) return;
 
-        g_planes_ui_draw_count.fetch_add(1, std::memory_order_relaxed);
         const auto *words = static_cast<const uint32_t *>(values);
         const uint32_t orig_flags = words[st->flags_word - first];
+
+        if (st->kind == kShaderLarpPlanesBase) {
+            // Standalone larp-hdr HDR10 unlock without LARP_HDR=1 on stretched/letterboxed/ultrawide outputs:
+            // ensure planes.rs base-plane pass knows the back buffer is PQ (flags |= 1) if exposure_mul != 1.0.
+            if ((orig_flags & 1u) == 0u) {
+                const uint32_t new_flags = orig_flags | 1u;
+                tl_in_planes_override = true;
+                cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, layout_param,
+                                         st->flags_word, 1u, &new_flags);
+                tl_in_planes_override = false;
+            }
+            return;
+        }
+
+        g_planes_ui_draw_count.fetch_add(1, std::memory_order_relaxed);
         const RenoDXShaderData data = read_shader_data_lockfree();
 
         tl_in_planes_override = true;
@@ -1938,7 +2017,9 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
         data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
         const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
         if (!hdr_on) data.ui_nits = 0.0f;
-        data.ui_flags = (hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
+        data.ui_flags = (st->kind == kShaderComposite)
+                            ? composite_strip_flags_float()
+                            : ((hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f);
         cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, st->param_index, 0,
                                  static_cast<uint32_t>(kShaderDataWords), &data);
     }
@@ -2030,7 +2111,7 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const bool ui_synced = g_hdr_applied.load(std::memory_order_relaxed) && pq_psos > 0u && (ui_psos > 0u || planes_ui_draws > 0u);
 
     // Status Banner
-    ImGui::Text("RenoDX HDR v1.1.1 (larp-hdr.addon64)");
+    ImGui::Text("RenoDX HDR v1.2.0 (larp-hdr.addon64)");
     ImGui::Separator();
 
     if (sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
@@ -2044,10 +2125,21 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     ImGui::Text("Display: min=%.4f nits | peak=%.0f nits | maxFF=%.0f nits | WinHDR=%s",
                 caps.min_nits, caps.max_nits, caps.max_ff_nits, caps.windows_hdr_active ? "ON" : "OFF");
 
+    const bool host_no_grad = g_host_no_gradient.load(std::memory_order_relaxed);
+    const bool host_no_ovl  = g_host_no_overlay.load(std::memory_order_relaxed);
+    const bool host_no_vig  = g_host_no_vignette.load(std::memory_order_relaxed);
+    char strip_tag[64] = "";
+    if (host_no_grad || host_no_ovl || host_no_vig) {
+        std::snprintf(strip_tag, sizeof(strip_tag), " [Host:%s%s%s]",
+                      host_no_vig ? " NoVig" : "",
+                      host_no_grad ? " NoGrad" : "",
+                      host_no_ovl ? " NoOverlay" : "");
+    }
+
     if (comp_draws > 0) {
         ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
-                           "Pre-UI Composite Hook (all 12 variants): ACTIVE (%u PSOs, %llu binds)",
-                           comp_psos, static_cast<unsigned long long>(comp_draws));
+                           "Pre-UI Composite Hook (all 12 variants): ACTIVE (%u PSOs, %llu binds)%s",
+                           comp_psos, static_cast<unsigned long long>(comp_draws), strip_tag);
     } else if (comp_psos > 0) {
         ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.30f, 1.0f),
                            "Pre-UI Composite Hook: Loaded (%u PSOs, waiting for scene draw)", comp_psos);
@@ -2303,7 +2395,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         case DLL_PROCESS_ATTACH:
             if (!reshade::register_addon(hinst)) return FALSE;
             load_config();
-            log_info("Loaded larp-hdr RenoDX v1.1.1 (mode=%d, tm_hook=%d, tm_type=%d)",
+            log_info("Loaded larp-hdr RenoDX v1.2.0 (mode=%d, tm_hook=%d, tm_type=%d)",
                      g_cfg.mode, g_cfg.enable_tonemapper_hook, g_cfg.tone_map_type);
             install_larp_hdr_hook();
             reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);

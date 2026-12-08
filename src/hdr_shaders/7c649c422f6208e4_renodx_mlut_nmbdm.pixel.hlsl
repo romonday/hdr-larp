@@ -140,7 +140,7 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_ui_nits;              // [16] Independent UI brightness (nits; <= 0 = game default)
     float rdx_white_clip;           // [17] White clip in paper-white multiples (<= 0 = auto)
     float rdx_shoulder_start;       // [18] Shoulder start fraction of peak (<= 0 = curve default)
-    float rdx_ui_flags;             // [19] > 0.5 = 6c948c6e+886e627b cb1 black_pt/contrast_s bypass synced
+    float rdx_ui_flags;             // [19] 6c94/886e: >0.5=cb1 sync; PS_Composite: bit0=NoGrad, bit1=NoOverlay, bit2=NoVig
 };
 
 static const float3 RDX_AP1_LUMA = float3(0.272228718f, 0.674081683f, 0.0536895208f);
@@ -796,6 +796,8 @@ void frag_main()
     float _1166 = ((_964 == 0.0f) || (_763 == 0.0f)) ? 0.0f : _76;
     precise float _77 = _1166 * _1142;
     float _1170 = ((_1166 == 0.0f) || (_1142 == 0.0f)) ? 0.0f : _77;
+    uint rdx_strip_mask = uint(rdx_ui_flags + 0.5f);
+    if ((rdx_strip_mask & 1u) != 0u) { _1156 = _761; _1161 = _762; _1170 = _763; }
     // Row 0x260 (.w 0x26c: console 0x40c, 0x8d8) and the falloff from rows 0x250, 0x270 and 0x280 that the
     // console computes twice with the same operands (0x424-0x4b0 and 0x8f8-0x984): once, here, where 0x26c is
     // not 0 (both uses test it). The console's two arms under EXEC (0x470 v_cmpx_gt_f32 1.0, 0x484 the other
@@ -1090,7 +1092,8 @@ void frag_main()
     else
     {
         float _2324 = asfloat(_1336);
-        if (rdx_flags > 0.5f && rdx_is_hdr) { _2324 *= saturate(rdx_vignette_strength); }
+        if ((rdx_strip_mask & 4u) != 0u) { _2324 = 0.0f; }
+        else if (rdx_flags > 0.5f) { _2324 *= saturate(rdx_vignette_strength); }
         precise float _146 = (-0.0f) - _1402;
         precise float _147 = (-0.0f) - _1407;
         precise float _148 = (-0.0f) - _1397;
@@ -1673,7 +1676,7 @@ void frag_main()
     uint _3690;
     uint _3691;
     uint _3692;
-    if ((asuint(_3449) == 0u) || (rdx_flags > 0.5f && rdx_is_hdr && rdx_vignette_strength <= 0.001f))
+    if ((asuint(_3449) == 0u) || ((rdx_strip_mask & 4u) != 0u) || (rdx_flags > 0.5f && rdx_vignette_strength <= 0.001f))
     {
         _3690 = _3412;
         _3691 = _3413;
@@ -1709,7 +1712,7 @@ void frag_main()
         bool _3563 = _3521 > 1.0f;
         precise float _246 = _3449 * _3561;
         float _3567 = ((_3449 == 0.0f) || (_3561 == 0.0f)) ? 0.0f : _246;
-        if (rdx_flags > 0.5f && rdx_is_hdr) { _3567 *= saturate(rdx_vignette_strength); }
+        if (rdx_flags > 0.5f) { _3567 *= saturate(rdx_vignette_strength); }
         uint _3589;
         uint _3590;
         uint _3591;
@@ -1849,7 +1852,7 @@ void frag_main()
     uint _3972;
     uint _3973;
     uint _3974;
-    if (asuint(_3856) == 0u)
+    if ((asuint(_3856) == 0u) || ((rdx_strip_mask & 2u) != 0u))
     {
         _3972 = asuint(_3896);
         _3973 = asuint(_3898);

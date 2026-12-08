@@ -64,7 +64,7 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_ui_nits;              // [16] Independent UI brightness (nits; <= 0 = game default)
     float rdx_white_clip;           // [17] White clip in paper-white multiples (<= 0 = auto)
     float rdx_shoulder_start;       // [18] Shoulder start fraction of peak (<= 0 = curve default)
-    float rdx_ui_flags;             // [19] > 0.5 = 6c948c6e+886e627b cb1 black_pt/contrast_s bypass synced
+    float rdx_ui_flags;             // [19] 6c94/886e: >0.5=cb1 sync; PS_Composite: bit0=NoGrad, bit1=NoOverlay, bit2=NoVig
 };
 
 static const float3 RDX_AP1_LUMA = float3(0.272228718f, 0.674081683f, 0.0536895208f);
@@ -602,12 +602,21 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool, has_noi
 """ + anchor_noise
         src = src.replace(anchor_noise, noise_code, 1)
 
-    # 5. Control pre-tonemap vignette (CB4(608)) with rdx_vignette_strength
+    # 4d. Honor host LARP_NO_SCREEN_GRADIENT=1 ("Dark Edges" postfx_grad_*) via bit 0 of rdx_ui_flags
+    anchor_grad = "    float _1170 = ((_1166 == 0.0f) || (_1142 == 0.0f)) ? 0.0f : _77;"
+    assert anchor_grad in src, "anchor_grad not found"
+    src = src.replace(
+        anchor_grad,
+        anchor_grad + "\n    uint rdx_strip_mask = uint(rdx_ui_flags + 0.5f);\n    if ((rdx_strip_mask & 1u) != 0u) { _1156 = _761; _1161 = _762; _1170 = _763; }",
+        1,
+    )
+
+    # 5. Control pre-tonemap vignette (CB4(608)) with rdx_vignette_strength (and host LARP_NO_VIGNETTE=1 bit 2)
     anchor_vig1 = "        float _2324 = asfloat(_1336);"
     assert anchor_vig1 in src, "anchor_vig1 not found"
     src = src.replace(
         anchor_vig1,
-        "        float _2324 = asfloat(_1336);\n        if (rdx_flags > 0.5f && rdx_is_hdr) { _2324 *= saturate(rdx_vignette_strength); }",
+        "        float _2324 = asfloat(_1336);\n        if ((rdx_strip_mask & 4u) != 0u) { _2324 = 0.0f; }\n        else if (rdx_flags > 0.5f) { _2324 *= saturate(rdx_vignette_strength); }",
         1,
     )
 
@@ -889,19 +898,28 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool, has_noi
         _3414 = asuint(rdx_out.z);"""
     src = src.replace(anchor2, replacement2, 1)
 
-    # 7. Short-circuit post-tonemap Reinhard HDR vignette when vignette_strength <= 0.001
+    # 7. Short-circuit post-tonemap Reinhard HDR vignette when vignette_strength <= 0.001 or host LARP_NO_VIGNETTE=1
     anchor_vig2_if = "    if (asuint(_3449) == 0u)"
     assert anchor_vig2_if in src, "anchor_vig2_if not found"
     src = src.replace(
         anchor_vig2_if,
-        "    if ((asuint(_3449) == 0u) || (rdx_flags > 0.5f && rdx_is_hdr && rdx_vignette_strength <= 0.001f))",
+        "    if ((asuint(_3449) == 0u) || ((rdx_strip_mask & 4u) != 0u) || (rdx_flags > 0.5f && rdx_vignette_strength <= 0.001f))",
         1,
     )
 
     anchor3 = "        float _3567 = ((_3449 == 0.0f) || (_3561 == 0.0f)) ? 0.0f : _246;"
     assert anchor3 in src, "anchor3 not found"
-    replacement3 = "        float _3567 = ((_3449 == 0.0f) || (_3561 == 0.0f)) ? 0.0f : _246;\n        if (rdx_flags > 0.5f && rdx_is_hdr) { _3567 *= saturate(rdx_vignette_strength); }"
+    replacement3 = "        float _3567 = ((_3449 == 0.0f) || (_3561 == 0.0f)) ? 0.0f : _246;\n        if (rdx_flags > 0.5f) { _3567 *= saturate(rdx_vignette_strength); }"
     src = src.replace(anchor3, replacement3, 1)
+
+    # 8. Honor host LARP_NO_SCREEN_OVERLAY=1 (CB4(1152) whole-screen overlay) via bit 1 of rdx_ui_flags
+    anchor_overlay = "    if (asuint(_3856) == 0u)"
+    assert anchor_overlay in src, "anchor_overlay not found"
+    src = src.replace(
+        anchor_overlay,
+        "    if ((asuint(_3856) == 0u) || ((rdx_strip_mask & 2u) != 0u))",
+        1,
+    )
 
     return src
 
