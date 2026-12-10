@@ -17,12 +17,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # src/build.cmd finds vcvars64.bat itself (Community, BuildTools, Professional or
-      # Enterprise), so no separate toolchain step is needed here.
+      # src/build.cmd finds vcvars64.bat itself, but the runner's Visual Studio may sit in a
+      # path it does not probe, so call it here first and keep the whole build's output.
       - name: Build the add-on
         shell: cmd
         working-directory: src
-        run: build.cmd
+        run: |
+          for %%V in (Enterprise Community Professional BuildTools) do (
+            if exist "C:\Program Files\Microsoft Visual Studio\2022\%%V\VC\Auxiliary\Build\vcvars64.bat" (
+              call "C:\Program Files\Microsoft Visual Studio\2022\%%V\VC\Auxiliary\Build\vcvars64.bat"
+            )
+          )
+          build.cmd > build.log 2>&1
+          set RC=%ERRORLEVEL%
+          type build.log
+          exit /b %RC%
+
+      - name: Upload the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: src/build.log
+          if-no-files-found: ignore
 
       - name: Upload larp-hdr.addon64
         uses: actions/upload-artifact@v4
