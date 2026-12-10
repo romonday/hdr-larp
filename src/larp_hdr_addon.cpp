@@ -1683,6 +1683,20 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         log_info("RenoDX matched %s shader: size=%zu, hash=0x%016llX",
                  kind == kShaderPqOutput ? "PQ-output" : (kind == kShaderUiHdr ? "HDR-UI" : "PS_Composite"),
                  sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)));
+        // [fork patch] keep a copy of every shader we are about to replace, under <addon dir>\
+        // hdr-dump\<size>-<hash>.dxil, so its real layout can be compared with the replacement's.
+        {
+            std::wstring dir = get_addon_dir() + L"hdr-dump";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            wchar_t name[160];
+            swprintf_s(name, L"\\%zu-%016llX.dxil", sz,
+                       static_cast<unsigned long long>(fnv1a64(shader->code, sz)));
+            const std::wstring path = dir + name;
+            if (FILE *dump = _wfopen(path.c_str(), L"wb")) {
+                std::fwrite(shader->code, 1, sz, dump);
+                std::fclose(dump);
+            }
+        }
 
         // Also detect host heap_view_slot and host-stripped PostFX passes (NoGrad/NoOverlay/NoVig)
         if (kind == kShaderPqOutput || kind == kShaderUiHdr || kind == kShaderComposite) {
