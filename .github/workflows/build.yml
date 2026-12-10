@@ -17,17 +17,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # src/build.cmd finds vcvars64.bat itself, but the runner's Visual Studio may sit in a
-      # path it does not probe, so call it here first and keep the whole build's output.
+      # src/build.cmd probes hardcoded "2022" paths; the runner's Visual Studio may be a newer
+      # version, so locate the C++ toolset through vswhere and call its vcvars here.
       - name: Build the add-on
         shell: cmd
         working-directory: src
         run: |
-          for %%V in (Enterprise Community Professional BuildTools) do (
-            if exist "C:\Program Files\Microsoft Visual Studio\2022\%%V\VC\Auxiliary\Build\vcvars64.bat" (
-              call "C:\Program Files\Microsoft Visual Studio\2022\%%V\VC\Auxiliary\Build\vcvars64.bat"
-            )
-          )
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          if not exist "%VSWHERE%" (echo no vswhere & exit /b 1)
+          set "VSDIR="
+          for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          if not defined VSDIR (echo no Visual Studio with the C++ tools & exit /b 1)
+          echo using "%VSDIR%"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat"
+          where cl.exe
           build.cmd > build.log 2>&1
           set RC=%ERRORLEVEL%
           type build.log
