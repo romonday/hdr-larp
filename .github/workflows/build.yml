@@ -41,6 +41,18 @@ jobs:
           path: src/build.log
           if-no-files-found: ignore
 
+      # GitHub keeps at most 10 annotations a step; the tail is the useful part, and the
+      # annotations are readable through the API without a token (the raw log is not).
+      - name: Annotate the build log
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path src/build.log) {
+            $lines = Get-Content src/build.log -Tail 40 | Where-Object { $_ -match 'error|Error|ERROR|fatal|LNK|D8021|not found' }
+            if (-not $lines) { $lines = Get-Content src/build.log -Tail 10 }
+            $lines | Select-Object -First 10 | ForEach-Object { Write-Host ("::error file=src/build.log::" + ($_ -replace "`r", "")) }
+          }
+
       - name: Upload larp-hdr.addon64
         uses: actions/upload-artifact@v4
         with:
