@@ -111,6 +111,8 @@ struct Config {
     float max_ff_nits_override = 0.0f;  // <= 0 = auto-detect from display
     int send_metadata = 0;              // 0 = let Win11 DWM manage metadata (recommended), 1 = static HDR10 metadata
     int enable_tonemapper_hook = 1;     // 1 = inject pre-UI RenoDX tonemapper + PQ/UI hooks
+    int enable_pq_hook = 1;             // [fork patch] 0 = leave larp's PQ output shader alone (it is replaced otherwise)
+    int enable_ui_hook = 1;             // [fork patch] 0 = leave larp's HDR UI compositor shader alone
 
     // RenoDX Tone Mapping & Color Grading
     int enabled = 1;                    // Master RenoDX toggle
@@ -173,6 +175,8 @@ struct PlanesLayoutInfo {
 std::mutex g_cfg_mutex;
 Config g_cfg{};
 std::atomic<int> g_enable_tonemapper_hook{1}; // Atomic copy for lock-free pipeline creation checks (M6)
+std::atomic<int> g_enable_pq_hook{1};         // [fork patch] see Config::enable_pq_hook
+std::atomic<int> g_enable_ui_hook{1};         // [fork patch] see Config::enable_ui_hook
 
 std::mutex g_caps_mutex;
 DisplayCaps g_last_caps{};
@@ -800,6 +804,8 @@ void save_config_to_ini(const Config &c) {
     write_ini_float(ini.c_str(), L"HDR", L"MaxFullFrameNits", c.max_ff_nits_override);
     write_ini_int(ini.c_str(), L"HDR", L"SendHDR10MetaData", c.send_metadata);
     write_ini_int(ini.c_str(), L"HDR", L"EnableTonemapperHook", c.enable_tonemapper_hook);
+    write_ini_int(ini.c_str(), L"HDR", L"EnablePqHook", c.enable_pq_hook);
+    write_ini_int(ini.c_str(), L"HDR", L"EnableUiHook", c.enable_ui_hook);
 
     write_ini_int(ini.c_str(), L"RenoDX", L"Enabled", c.enabled);
     write_ini_int(ini.c_str(), L"RenoDX", L"ToneMapType", c.tone_map_type);
@@ -868,6 +874,8 @@ void load_config() {
             g_cfg.max_ff_nits_override = read_ini_float(ini.c_str(), L"HDR", L"MaxFullFrameNits", 0.0f);
             g_cfg.send_metadata = GetPrivateProfileIntW(L"HDR", L"SendHDR10MetaData", 0, ini.c_str());
             g_cfg.enable_tonemapper_hook = GetPrivateProfileIntW(L"HDR", L"EnableTonemapperHook", 1, ini.c_str());
+            g_cfg.enable_pq_hook = GetPrivateProfileIntW(L"HDR", L"EnablePqHook", 1, ini.c_str());
+            g_cfg.enable_ui_hook = GetPrivateProfileIntW(L"HDR", L"EnableUiHook", 1, ini.c_str());
 
             g_cfg.enabled = GetPrivateProfileIntW(L"RenoDX", L"Enabled", 1, ini.c_str());
             g_cfg.tone_map_type = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"RenoDX", L"ToneMapType", 1, ini.c_str())), 0, 6);
@@ -895,6 +903,8 @@ void load_config() {
             copy = g_cfg;
         }
         g_enable_tonemapper_hook.store(copy.enable_tonemapper_hook, std::memory_order_relaxed);
+    g_enable_pq_hook.store(copy.enable_pq_hook, std::memory_order_relaxed);
+    g_enable_ui_hook.store(copy.enable_ui_hook, std::memory_order_relaxed);
     }
     if (write_default) {
         save_config_to_ini(copy);
@@ -1657,6 +1667,22 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         }
 
         if (!matched) return false;
+
+        // [fork patch] each replacement can be left out on its own: a fork whose PQ or UI shader
+        // binds differently than larp-dilih's is blacked out by that one replacement alone.
+        if (kind == kShaderPqOutput && g_enable_pq_hook.load(std::memory_order_relaxed) == 0) {
+            static std::atomic<bool> said_pq{false};
+            if (!said_pq.exchange(true)) log_info("fork patch: the PQ output shader is left alone (EnablePqHook=0)");
+            return false;
+        }
+        if (kind == kShaderUiHdr && g_enable_ui_hook.load(std::memory_order_relaxed) == 0) {
+            static std::atomic<bool> said_ui{false};
+            if (!said_ui.exchange(true)) log_info("fork patch: the HDR UI shader is left alone (EnableUiHook=0)");
+            return false;
+        }
+        log_info("RenoDX matched %s shader: size=%zu, hash=0x%016llX",
+                 kind == kShaderPqOutput ? "PQ-output" : (kind == kShaderUiHdr ? "HDR-UI" : "PS_Composite"),
+                 sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)));
 
         // Also detect host heap_view_slot and host-stripped PostFX passes (NoGrad/NoOverlay/NoVig)
         if (kind == kShaderPqOutput || kind == kShaderUiHdr || kind == kShaderComposite) {

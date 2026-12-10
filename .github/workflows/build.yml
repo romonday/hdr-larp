@@ -1,0 +1,39 @@
+name: Build larp-hdr.addon64
+
+# Builds the ReShade add-on with MSVC on a GitHub runner, so the fork-patched
+# add-on can be tested against a larp build without a local C++ toolchain.
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: cl.exe (src/build.cmd)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Where the compiler is
+        shell: cmd
+        run: |
+          where cl.exe || (
+            if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" echo found Enterprise
+            if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" echo found Community
+          )
+
+      - name: Build the add-on
+        shell: cmd
+        working-directory: src
+        run: build.cmd
+
+      - name: Upload larp-hdr.addon64
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-hdr-addon64
+          path: src/larp-hdr.addon64
+          if-no-files-found: error
+          retention-days: 14
