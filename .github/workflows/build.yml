@@ -17,14 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Where the compiler is
-        shell: cmd
-        run: |
-          where cl.exe || (
-            if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" echo found Enterprise
-            if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" echo found Community
-          )
-
+      # src/build.cmd finds vcvars64.bat itself (Community, BuildTools, Professional or
+      # Enterprise), so no separate toolchain step is needed here.
       - name: Build the add-on
         shell: cmd
         working-directory: src
