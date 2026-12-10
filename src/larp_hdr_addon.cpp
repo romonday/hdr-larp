@@ -111,6 +111,7 @@ struct Config {
     float max_ff_nits_override = 0.0f;  // <= 0 = auto-detect from display
     int send_metadata = 0;              // 0 = let Win11 DWM manage metadata (recommended), 1 = static HDR10 metadata
     int enable_tonemapper_hook = 1;     // 1 = inject pre-UI RenoDX tonemapper + PQ/UI hooks
+    int enable_composite_hook = 1;    // [fork patch] 0 = leave the scene composite shader alone
     int enable_pq_hook = 1;             // [fork patch] 0 = leave larp's PQ output shader alone (it is replaced otherwise)
     int enable_ui_hook = 1;             // [fork patch] 0 = leave larp's HDR UI compositor shader alone
 
@@ -175,6 +176,7 @@ struct PlanesLayoutInfo {
 std::mutex g_cfg_mutex;
 Config g_cfg{};
 std::atomic<int> g_enable_tonemapper_hook{1}; // Atomic copy for lock-free pipeline creation checks (M6)
+std::atomic<int> g_enable_composite_hook{1}; // [fork patch]
 std::atomic<int> g_enable_pq_hook{1};         // [fork patch] see Config::enable_pq_hook
 std::atomic<int> g_enable_ui_hook{1};         // [fork patch] see Config::enable_ui_hook
 
@@ -804,6 +806,7 @@ void save_config_to_ini(const Config &c) {
     write_ini_float(ini.c_str(), L"HDR", L"MaxFullFrameNits", c.max_ff_nits_override);
     write_ini_int(ini.c_str(), L"HDR", L"SendHDR10MetaData", c.send_metadata);
     write_ini_int(ini.c_str(), L"HDR", L"EnableTonemapperHook", c.enable_tonemapper_hook);
+    write_ini_int(ini.c_str(), L"HDR", L"EnableCompositeHook", c.enable_composite_hook);
     write_ini_int(ini.c_str(), L"HDR", L"EnablePqHook", c.enable_pq_hook);
     write_ini_int(ini.c_str(), L"HDR", L"EnableUiHook", c.enable_ui_hook);
 
@@ -874,6 +877,7 @@ void load_config() {
             g_cfg.max_ff_nits_override = read_ini_float(ini.c_str(), L"HDR", L"MaxFullFrameNits", 0.0f);
             g_cfg.send_metadata = GetPrivateProfileIntW(L"HDR", L"SendHDR10MetaData", 0, ini.c_str());
             g_cfg.enable_tonemapper_hook = GetPrivateProfileIntW(L"HDR", L"EnableTonemapperHook", 1, ini.c_str());
+            g_cfg.enable_composite_hook = GetPrivateProfileIntW(L"HDR", L"EnableCompositeHook", 1, ini.c_str());
             g_cfg.enable_pq_hook = GetPrivateProfileIntW(L"HDR", L"EnablePqHook", 1, ini.c_str());
             g_cfg.enable_ui_hook = GetPrivateProfileIntW(L"HDR", L"EnableUiHook", 1, ini.c_str());
 
@@ -903,6 +907,7 @@ void load_config() {
             copy = g_cfg;
         }
         g_enable_tonemapper_hook.store(copy.enable_tonemapper_hook, std::memory_order_relaxed);
+    g_enable_composite_hook.store(copy.enable_composite_hook, std::memory_order_relaxed);
     g_enable_pq_hook.store(copy.enable_pq_hook, std::memory_order_relaxed);
     g_enable_ui_hook.store(copy.enable_ui_hook, std::memory_order_relaxed);
     }
@@ -1670,6 +1675,11 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
 
         // [fork patch] each replacement can be left out on its own: a fork whose PQ or UI shader
         // binds differently than larp-dilih's is blacked out by that one replacement alone.
+        if (kind == kShaderComposite && g_enable_composite_hook.load(std::memory_order_relaxed) == 0) {
+            static std::atomic<bool> said_comp{false};
+            if (!said_comp.exchange(true)) log_info("fork patch: the scene composite is left alone (EnableCompositeHook=0)");
+            return false;
+        }
         if (kind == kShaderPqOutput && g_enable_pq_hook.load(std::memory_order_relaxed) == 0) {
             static std::atomic<bool> said_pq{false};
             if (!said_pq.exchange(true)) log_info("fork patch: the PQ output shader is left alone (EnablePqHook=0)");
